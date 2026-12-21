@@ -17,6 +17,17 @@ if sys.argv[1:] == ["hook"]:
         Path("hook-error").write_text("".join(traceback.format_exception(t,v,b)))
     sys.excepthook=capture
     data = json.load(sys.stdin)
+    from ucode.smart_routing import native_codex as native, codex_direct, routing
+    host = "https://example.invalid"
+    home = Path(os.environ["CODEX_HOME"])
+    native.preference=lambda:dict(generation="probe",mode="direct",enabled_at=0,host=host,workspace_id="551",hooks_path=str(home/"hooks.json"),default_enabled=False)
+    if data["hook_event_name"] == "UserPromptSubmit":
+        result = native.route(data,host,"551")
+        with (home/"prompts").open("a") as log:
+            log.write(json.dumps([data.get("agent_id"), data.get("prompt"), result])+"\n")
+        if result:
+            print(json.dumps(result))
+        raise SystemExit
     lines = [json.loads(x) for x in Path(data["transcript_path"]).read_text().splitlines()]
     meta = lines[0]["payload"]
     proof = [
@@ -44,7 +55,6 @@ if sys.argv[1:] == ["hook"]:
     native.codex_routing.validate_codex_model_list=lambda *_a,**_kw:{"routing_disabled":False}
     native.codex_routing.request_routing_decision=lambda *_a,**_kw:(routing.RoutingDecision("system.ai.gpt-5-5"),None)
     codex_direct.build_tool_base_url=lambda *_: (home/"url").read_text()
-    native.preference=lambda:dict(generation="probe",mode="direct",enabled_at=0,host=host,workspace_id="551",hooks_path=str(home/"hooks.json"))
     result = native.route(data,host,"551")
     obs["routed"]=bool(result)
     obs["types"]=[(x["type"], x["payload"].get("type")) for x in lines if isinstance(x.get("payload"),dict)][-18:]
@@ -135,6 +145,10 @@ wire_api="responses"
 X-Databricks-Workspace-Id="551"\nX-Databricks-Org-Id="551"
 '''
     hook = f"""
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type="command"
+command="{sys.executable} {Path(__file__).resolve()} hook"
 [[hooks.PreToolUse]]
 matcher=".*spawn_agent$"
 [[hooks.PreToolUse.hooks]]
@@ -238,7 +252,27 @@ non_code_mode_only=false
                 seen.clear()
                 switches += ["resume", "--last"]
             (path/"url").write_text(url+"/a/v1")
-            switches=[]
+            skill=path/"skills/smart-router/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text((Path(__file__).resolve().parents[1]/"skills/smart-router/SKILL.md").read_text())
+            run_env={"PATH": os.environ["PATH"], "HOME": tmp, "CODEX_HOME": tmp}
+            first_turn=True
+            for index, action in enumerate(["status","on","status","off","status","on"]):
+                command=["codex","exec","--skip-git-repo-check","-m","gpt-5.6-sol"]
+                if index:
+                    command.extend(["resume","--last"])
+                turn=subprocess.run([*command, "$smart-router "+action],cwd=tmp,env=run_env,capture_output=True,text=True,timeout=35)
+                print("chat command", action, turn.returncode,turn.stdout[-150:], turn.stderr[-380:])
+                if (path/"hook-error").exists():
+                    print((path/"hook-error").read_text())
+                recorded=json.loads((path/"prompts").read_text().splitlines()[-1])
+                expected=["off","on","on","off","off","on"][index]
+                print(recorded)
+                assert turn.returncode==0 and turn.stdout.strip()=="done"
+                assert f"is {expected} for this Codex session" in recorded[2]["hookSpecificOutput"]["additionalContext"]
+            first_turn=False
+            seen.clear()
+            switches=["resume","--last"]
             result = subprocess.run(
                 [
                     "codex",
@@ -271,5 +305,5 @@ non_code_mode_only=false
             assert results[mode]["plaintext"]
             assert all(x[:2] == seen[0][:2] for x in seen)
             print("verified", mode, seen[0][:2], "child model gpt-5.5")
-    assert all(x == results["normal"] for x in results.values())
+    assert all(x["routed"] for x in results.values())
     server.shutdown()
