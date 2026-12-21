@@ -1,0 +1,24 @@
+name: Codex direct probe
+on:
+  push:
+    branches: [smart-router-codex-direct-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.repository == 'rohita5l/unity-gateway'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: npm install --prefix "$RUNNER_TEMP/fixture" --ignore-scripts @openai/codex@0.179.0
+      - run: |
+          export PATH="$RUNNER_TEMP/fixture/node_modules/.bin:$PATH"
+          codex --version
+          test ! -e /etc/codex
+          sudo mkdir /etc/codex
+          python3 -m venv .venv
+          .venv/bin/pip install -q .
+          .venv/bin/python -u scripts/codex_provider_probe.py
