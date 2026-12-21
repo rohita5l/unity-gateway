@@ -12,6 +12,10 @@ from pathlib import Path
 args = {"task_name": "worker", "message": "summarize", "fork_turns": "none"}
 provider = "Databricks"
 if sys.argv[1:] == ["hook"]:
+    import traceback
+    def capture(t,v,b):
+        Path("hook-error").write_text("".join(traceback.format_exception(t,v,b)))
+    sys.excepthook=capture
     data = json.load(sys.stdin)
     lines = [json.loads(x) for x in Path(data["transcript_path"]).read_text().splitlines()]
     meta = lines[0]["payload"]
@@ -252,6 +256,8 @@ non_code_mode_only=false
                 timeout=35,
             )
             print(mode, result.returncode, result.stdout[-100:], result.stderr[-2000:])
+            if (path/"hook-error").exists():
+                print((path/"hook-error").read_text())
             obs = path / "observed.json"
             print(mode, obs.read_text() if obs.exists() else "no hook")
             assert result.returncode == 0 and result.stdout.strip() == "done"
