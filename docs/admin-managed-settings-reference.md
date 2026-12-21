@@ -267,4 +267,12 @@ Check the tables for the `ug` version that your fleet runs.
 | `provider.databricks-oss` | Reserved |  | Yes |  | The AI Gateway provider for open-weight models. Unity Gateway writes only its `whitelist`, from the managed model list. |
 | `provider.databricks-openai` | Reserved |  | Yes |  | The AI Gateway provider for GPT models. Unity Gateway writes only its `whitelist`, from the managed model list. |
 
+### GitHub Copilot: `github_copilot.managed_settings`
+
+| Key | Class | Feature | Written by Unity Gateway | Value | Note |
+| --- | --- | --- | --- | --- | --- |
+| `copilotInferenceUrl` | Reserved while a feature is on | `seat_relay` | No |  | While GitHub Copilot's provider service relays each developer's GitHub Copilot seat, Copilot's own model turns must reach Unity Gateway's seat relay, and another URL would send them past the gateway. The relay runs for each developer, so the machine-wide file doesn't name it. |
+| `copilotInferenceAuthProvider` | Reserved while a feature is on | `seat_relay` | No |  | It would replace the GitHub token Unity Gateway's seat relay needs. |
+| `allowedMcpServers` | Shared list |  | Yes |  | When you set an allowlist, Unity Gateway adds the MCP servers it registers for GitHub Copilot, as `serverName` entries. |
+
 <!-- END GENERATED OWNERSHIP TABLES -->
