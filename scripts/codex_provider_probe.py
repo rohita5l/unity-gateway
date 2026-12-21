@@ -44,6 +44,7 @@ if sys.argv[1:] == ["hook"]:
     raise SystemExit
 
 seen = []
+first_turn = False
 child = threading.Event()
 
 
@@ -53,18 +54,18 @@ class Gateway(BaseHTTPRequestHandler):
         seen.append((self.path, self.headers.get("X-Databricks-Workspace-Id"), body.get("model")))
         number = len(seen)
         print("request", mode, seen[-1])
-        if body["model"] == "gpt-5.5":
+        if body["model"] == target:
             child.set()
         elif number > 1:
             child.wait(timeout=2)
 
-        if number == 1:
+        if number == 1 and not first_turn:
             item = {
                 "type": "function_call",
                 "call_id": "call_1",
                 "name": "spawn_agent",
                 "namespace": "collaboration",
-                "arguments": json.dumps(args),
+                "arguments": json.dumps({**args, "model": target} if mode == "gateway" else args),
                 "encrypted_function_args": [],
             }
         else:
@@ -117,7 +118,19 @@ type="command"
 command="python3 {Path(__file__).resolve()} hook"
 """
     results = {}
-    for mode in ["normal", "changed", "legacy", "legacy-env", "locked", "locked-env"]:
+    for mode in [
+        "normal",
+        "changed",
+        "legacy",
+        "legacy-env",
+        "locked",
+        "locked-env",
+        "profile",
+        "resume",
+        "locked-resume",
+        "gateway",
+    ]:
+        target = "catalog.schema.specialist" if mode == "gateway" else "gpt-5.5"
         child.clear()
         subprocess.run(
             ["sudo", "tee", "/etc/codex/managed_config.toml"],
@@ -144,7 +157,9 @@ non_code_mode_only=false
             )
             subprocess.run(
                 ["sudo", "tee", "/etc/codex/requirements.toml"],
-                input=hook + (config if mode.startswith("locked") else ""),
+                input=""
+                if mode == "gateway"
+                else hook + (config if mode.startswith("locked") else ""),
                 text=True,
                 check=True,
                 stdout=subprocess.DEVNULL,
@@ -164,6 +179,29 @@ non_code_mode_only=false
                     "-c",
                     f'model_providers.{provider}.env_http_headers.X-Databricks-Workspace-Id="PROBE_WS"',
                 ]
+            if mode == "profile":
+                (path / "alternate.config.toml").write_text(
+                    config.replace("/a/v1", "/b/v1").replace('="551"', '="999"')
+                )
+                switches = ["--profile", "alternate"]
+            if mode.endswith("resume"):
+                first_turn = True
+                original = subprocess.run(
+                    ["codex", "exec", "--skip-git-repo-check", "-m", "gpt-5.6-sol", "First"],
+                    cwd=tmp,
+                    env={"PATH": os.environ["PATH"], "HOME": tmp, "CODEX_HOME": tmp},
+                    capture_output=True,
+                    text=True,
+                    timeout=35,
+                    check=True,
+                )
+                assert original.stdout.strip() == "done" and seen[0][:2] == (
+                    "/a/v1/responses",
+                    "551",
+                )
+                first_turn = False
+                seen.clear()
+                switches += ["resume", "--last"]
             result = subprocess.run(
                 [
                     "codex",
@@ -185,6 +223,10 @@ non_code_mode_only=false
             print(mode, obs.read_text() if obs.exists() else "no hook")
             assert result.returncode == 0 and result.stdout.strip() == "done"
             assert child.is_set()
+            if mode == "gateway":
+                assert not obs.exists()
+                print("verified gateway-selected child without hook", seen)
+                continue
             results[mode] = json.loads(obs.read_text())
             assert results[mode]["provider"] == provider and results[mode]["matching_args"]
             assert results[mode]["plaintext"]
