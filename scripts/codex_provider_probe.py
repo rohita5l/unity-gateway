@@ -44,6 +44,7 @@ if sys.argv[1:] == ["hook"]:
     raise SystemExit
 
 seen = []
+child = threading.Event()
 
 
 class Gateway(BaseHTTPRequestHandler):
@@ -51,7 +52,12 @@ class Gateway(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         seen.append((self.path, self.headers.get("X-Databricks-Workspace-Id"), body.get("model")))
         number = len(seen)
-        print("request", seen[-1])
+        print("request", mode, seen[-1])
+        if body["model"] == "gpt-5.5":
+            child.set()
+        elif number > 1:
+            child.wait(timeout=2)
+
         if number == 1:
             item = {
                 "type": "function_call",
@@ -110,7 +116,16 @@ matcher=".*spawn_agent$"
 type="command"
 command="python3 {Path(__file__).resolve()} hook"
 """
-    for mode in ["normal", "changed", "locked"]:
+    results = {}
+    for mode in ["normal", "changed", "legacy", "legacy-env", "locked", "locked-env"]:
+        child.clear()
+        subprocess.run(
+            ["sudo", "tee", "/etc/codex/managed_config.toml"],
+            input=config if mode.startswith("legacy") else "",
+            text=True,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
         with tempfile.TemporaryDirectory() as tmp:
             seen.clear()
             path = Path(tmp)
@@ -129,7 +144,7 @@ non_code_mode_only=false
             )
             subprocess.run(
                 ["sudo", "tee", "/etc/codex/requirements.toml"],
-                input=hook + (config if mode == "locked" else ""),
+                input=hook + (config if mode.startswith("locked") else ""),
                 text=True,
                 check=True,
                 stdout=subprocess.DEVNULL,
@@ -144,6 +159,11 @@ non_code_mode_only=false
                     f'model_providers.{provider}.http_headers.X-Databricks-Workspace-Id="999"',
                 ]
             )
+            if mode.endswith("-env"):
+                switches += [
+                    "-c",
+                    f'model_providers.{provider}.env_http_headers.X-Databricks-Workspace-Id="PROBE_WS"',
+                ]
             result = subprocess.run(
                 [
                     "codex",
@@ -155,7 +175,7 @@ non_code_mode_only=false
                     "Delegate",
                 ],
                 cwd=tmp,
-                env={"PATH": os.environ["PATH"], "HOME": tmp, "CODEX_HOME": tmp},
+                env={"PATH": os.environ["PATH"], "HOME": tmp, "CODEX_HOME": tmp, "PROBE_WS": "888"},
                 capture_output=True,
                 text=True,
                 timeout=35,
@@ -163,4 +183,12 @@ non_code_mode_only=false
             print(mode, result.returncode, result.stdout[-100:], result.stderr[-800:])
             obs = path / "observed.json"
             print(mode, obs.read_text() if obs.exists() else "no hook")
+            assert result.returncode == 0 and result.stdout.strip() == "done"
+            assert child.is_set()
+            results[mode] = json.loads(obs.read_text())
+            assert results[mode]["provider"] == provider and results[mode]["matching_args"]
+            assert results[mode]["plaintext"]
+            assert all(x[:2] == seen[0][:2] for x in seen)
+            print("verified", mode, seen[0][:2], "child model gpt-5.5")
+    assert all(x == results["normal"] for x in results.values())
     server.shutdown()
