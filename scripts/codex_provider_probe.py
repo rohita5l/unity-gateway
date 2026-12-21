@@ -53,6 +53,17 @@ class Gateway(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         seen.append((self.path, self.headers.get("X-Databricks-Workspace-Id"), body.get("model")))
         number = len(seen)
+        if number > 1 and mode.startswith("gateway"):
+            print(
+                "spawn outcome",
+                str(
+                    [
+                        i.get("output")
+                        for i in body.get("input", [])
+                        if i.get("type") == "function_call_output"
+                    ]
+                )[:280],
+            )
         print("request", mode, seen[-1])
         if body["model"] == target:
             child.set()
@@ -65,7 +76,9 @@ class Gateway(BaseHTTPRequestHandler):
                 "call_id": "call_1",
                 "name": "spawn_agent",
                 "namespace": "collaboration",
-                "arguments": json.dumps({**args, "model": target} if mode == "gateway" else args),
+                "arguments": json.dumps(
+                    {**args, "model": target} if mode.startswith("gateway") else args
+                ),
                 "encrypted_function_args": [],
             }
         else:
@@ -129,8 +142,9 @@ command="python3 {Path(__file__).resolve()} hook"
         "resume",
         "locked-resume",
         "gateway",
+        "gateway-catalog",
     ]:
-        target = "catalog.schema.specialist" if mode == "gateway" else "gpt-5.5"
+        target = "catalog.schema.specialist" if mode == "gateway-catalog" else "gpt-5.5"
         child.clear()
         subprocess.run(
             ["sudo", "tee", "/etc/codex/managed_config.toml"],
@@ -158,7 +172,7 @@ non_code_mode_only=false
             subprocess.run(
                 ["sudo", "tee", "/etc/codex/requirements.toml"],
                 input=""
-                if mode == "gateway"
+                if mode.startswith("gateway")
                 else hook + (config if mode.startswith("locked") else ""),
                 text=True,
                 check=True,
@@ -179,6 +193,28 @@ non_code_mode_only=false
                     "-c",
                     f'model_providers.{provider}.env_http_headers.X-Databricks-Workspace-Id="PROBE_WS"',
                 ]
+            if mode == "gateway-catalog":
+                bundled = json.loads(
+                    subprocess.check_output(
+                        ["codex", "debug", "models", "--bundled"],
+                        cwd=tmp,
+                        env={"PATH": os.environ["PATH"], "HOME": tmp, "CODEX_HOME": tmp},
+                        timeout=10,
+                    )
+                )
+                row = next(m for m in bundled["models"] if m["slug"] == "gpt-5.5")
+                bundled["models"].append(
+                    {
+                        **row,
+                        "slug": target,
+                        "display_name": target,
+                        "visibility": "list",
+                        "supported_in_api": True,
+                    }
+                )
+                catalog = path / "fixture.json"
+                catalog.write_text(json.dumps(bundled))
+                switches += ["-c", f'model_catalog_json="{catalog}"']
             if mode == "profile":
                 (path / "alternate.config.toml").write_text(
                     config.replace("/a/v1", "/b/v1").replace('="551"', '="999"')
@@ -223,7 +259,7 @@ non_code_mode_only=false
             print(mode, obs.read_text() if obs.exists() else "no hook")
             assert result.returncode == 0 and result.stdout.strip() == "done"
             assert child.is_set()
-            if mode == "gateway":
+            if mode.startswith("gateway"):
                 assert not obs.exists()
                 print("verified gateway-selected child without hook", seen)
                 continue
