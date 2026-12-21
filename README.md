@@ -1341,6 +1341,8 @@ ug configure smart-router enable --agents claude,cowork
 ug configure smart-router enable --all
 ug configure smart-router disable cowork
 ug configure smart-router disable --all
+ug configure smart-router uninstall claude,codex
+ug configure smart-router uninstall --all
 ug configure smart-router status
 ```
 
@@ -1350,6 +1352,12 @@ checklist. Use `ug configure smart-router enable` or `disable` without targets t
 pick integrations for that action. Pass names
 separated by spaces or commas, use `--agents` with a comma-separated list,
 or use `--all` for all supported targets in the selected scope.
+
+Use `uninstall` to remove personal hooks, unchanged UG-installed skills and
+generated agents, including files retained after disabling Claude. Cowork keeps
+its shared plugin and removes the routing components. Restart affected apps
+after removal. Machine installations require an administrator to run
+`ug configure smart-router uninstall --global claude`.
 
 `claude` and `claude-desktop` change one shared preference. The CLI and
 [local Desktop Code sessions](https://code.claude.com/docs/en/desktop#shared-configuration)
@@ -1391,9 +1399,11 @@ transcript before asking the router. A configured UG catalog supplies exact
 visible model IDs, including custom services. Unscoped connections without a
 catalog use UG's saved workspace model list and Codex's bundled model names.
 An explicit model or role, an opaque assignment, a nested code-mode call or
-missing transcript evidence leaves Codex's delegation unchanged. There is no
-first-turn routing or in-session usage report. Disable or change the persistent
-preference through configure. Machine-only configure does not install this user hook.
+missing transcript evidence leaves Codex's delegation unchanged. Use `$smart-router on`, `$smart-router off` or `$smart-router status` as a standalone
+Codex prompt. The local prompt hook recognizes just these commands in a root
+thread. It stores the selection for that chat without saving the prompt.
+There is no first-turn routing or in-session usage report. Machine-only configure
+does not install these user hooks.
 
 An existing Codex app relay and UG catalog still use per-request workspace
 evidence for direct plaintext spawns. Linux CLI client behavior has been
