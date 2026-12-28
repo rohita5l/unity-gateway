@@ -6311,7 +6311,7 @@ def default(
             os.environ[UG_HEADERS_ENV_VAR] = merged
         else:
             os.environ.pop(UG_HEADERS_ENV_VAR, None)
-    if ctx.invoked_subcommand in {"claude", "codex"}:
+    if TOOL_ALIASES.get(ctx.invoked_subcommand or "") in {"claude", "codex"}:
         # The child agent's own `ug auth-token` calls come from ug's launch, not a direct session.
         os.environ[UCODE_LAUNCHED_BY_UG_ENV_VAR] = "1"
     if ctx.invoked_subcommand != "revert":
