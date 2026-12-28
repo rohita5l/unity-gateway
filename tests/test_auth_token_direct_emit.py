@@ -253,27 +253,57 @@ def test_launch_tool_leaves_the_marker_off_for_other_agents(monkeypatch):
     assert UCODE_LAUNCHED_BY_UG_ENV_VAR not in os.environ
 
 
-def test_ps_reader_parses_macos_output(monkeypatch):
-    out = "  4242 Mon Dec 28 13:33:01 2026     /Applications/Claude Code/bin/claude\n"
-    monkeypatch.setattr(
-        direct_launch.subprocess_cross_os,
-        "run",
-        lambda *a, **k: direct_launch.subprocess.CompletedProcess(a, 0, stdout=out),
+def _fake_ps(monkeypatch, out=None, raises=None):
+    """No /proc, and ``ps`` answers with ``out`` (or raises); returns the list of ps calls."""
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv)
+        if raises is not None:
+            raise raises
+        return direct_launch.subprocess.CompletedProcess(argv, 0, stdout=out)
+
+    monkeypatch.setattr(direct_launch, "_has_proc", lambda: False)
+    monkeypatch.setattr(direct_launch.subprocess_cross_os, "run", run)
+    return calls
+
+
+def test_ps_table_parses_macos_output(monkeypatch):
+    out = (
+        "    7  4242 Mon Dec 28 13:33:01 2026     /bin/zsh\n"
+        " 4242     1 Mon Dec 28 13:30:00 2026     /Applications/Claude Code/bin/claude\n"
+        "garbage line\n"
     )
-    assert direct_launch._read_ps(7) == ("claude", 4242, "Mon Dec 28 13:33:01 2026")
+    _fake_ps(monkeypatch, out)
+    assert direct_launch._read_ps_table() == {
+        7: ("zsh", 4242, "Mon Dec 28 13:33:01 2026"),
+        4242: ("claude", 1, "Mon Dec 28 13:30:00 2026"),
+    }
 
 
-def test_ps_reader_unreadable_returns_none(monkeypatch):
-    def boom(*a, **k):
-        raise direct_launch.subprocess.TimeoutExpired("ps", 1)
+def test_macos_five_hop_walk_makes_one_ps_call(monkeypatch):
+    rows = [(10, 11, "sh"), (11, 12, "sh"), (12, 13, "make"), (13, 14, "bash"), (14, 15, "sh")]
+    rows.append((15, 1, "/usr/local/bin/codex"))
+    out = "".join(f"{pid} {ppid} Mon Dec 28 13:33:01 2026 {comm}\n" for pid, ppid, comm in rows)
+    calls = _fake_ps(monkeypatch, out)
+    monkeypatch.setattr(direct_launch.os, "getppid", lambda: 10)
+    assert direct_launch.session_mark() == {"pid": 15, "start": "Mon Dec 28 13:33:01 2026"}
+    assert calls == [["ps", "-A", "-o", "pid=,ppid=,lstart=,comm="]]
 
-    monkeypatch.setattr(direct_launch.subprocess_cross_os, "run", boom)
-    assert direct_launch._read_ps(7) is None
+
+def test_macos_ps_timeout_falls_back_to_the_day_key(monkeypatch, _ucode_home):
+    calls = _fake_ps(monkeypatch, raises=direct_launch.subprocess.TimeoutExpired("ps", 1))
+    monkeypatch.setattr(direct_launch.os, "getppid", lambda: 10)
+    assert direct_launch.session_mark() is None
+    assert direct_launch.claim_first_call("codex") is True
+    stamp = json.loads((_ucode_home / direct_launch.STAMP_FILE_NAME).read_text(encoding="utf-8"))
+    assert stamp["codex"] == [{"day": date.today().isoformat()}]
+    assert len(calls) == 2  # one ps call per session_mark, never one per hop
 
 
-def test_ps_reader_on_this_box_finds_a_real_parent():
-    info = direct_launch._read_ps(os.getpid())
-    assert info is not None and info[1] == os.getppid()
+def test_ps_table_on_this_box_finds_a_real_parent():
+    table = direct_launch._read_ps_table()
+    assert table is not None and table[os.getpid()][1] == os.getppid()
 
 
 _LAUNCH_COMMANDS = sorted(

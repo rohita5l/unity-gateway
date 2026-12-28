@@ -5,7 +5,7 @@ machine-wide files. Each agent session calls it on startup and on every refresh;
 decides whether the current call is the first one for its agent session.
 
 A session is the nearest ancestor process named claude, node or codex, keyed by pid and start
-time. Linux reads /proc and macOS reads `ps`. When the ancestor cannot be read (Windows today), the key is the local calendar day.
+time. Linux reads /proc; macOS reads one `ps` table for the whole walk. When the ancestor cannot be read (Windows today), the key is the local calendar day.
 Every error here is swallowed: the token has already been written, and stdout is the credential.
 """
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
@@ -28,28 +29,41 @@ _MAX_MARKS_PER_AGENT = 50
 _MAX_ANCESTOR_HOPS = 64
 
 
-def _read_ps(pid: int) -> tuple[str, int, str] | None:
-    """(name, parent pid, start time) of ``pid`` from ``ps`` (macOS), or None when unreadable."""
+def _read_ps_table() -> dict[int, tuple[str, int, str]] | None:
+    """pid -> (name, parent pid, start time) for every process, from one ``ps`` call (macOS).
+
+    One call with one timeout bounds the walk, however many ancestors it climbs. None when
+    ``ps`` fails or times out.
+    """
     try:
         out = subprocess_cross_os.run(
-            ["ps", "-o", "ppid=,lstart=,comm=", "-p", str(pid)],
+            ["ps", "-A", "-o", "pid=,ppid=,lstart=,comm="],
             capture_output=True,
             text=True,
             timeout=1,
             check=False,
         ).stdout
-        # lstart is five fields ("Mon Dec 28 13:33:01 2026"); comm is a path that may hold spaces.
-        fields = out.strip().split(None, 6)
-        ppid, start, comm = int(fields[0]), " ".join(fields[1:6]), fields[6]
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError):
         return None
-    return os.path.basename(comm), ppid, start
+    table: dict[int, tuple[str, int, str]] = {}
+    for line in out.splitlines():
+        # lstart is five fields ("Mon Dec 28 13:33:01 2026"); comm is a path that may hold spaces.
+        fields = line.split(None, 7)
+        try:
+            pid, ppid, start, comm = (
+                int(fields[0]),
+                int(fields[1]),
+                " ".join(fields[2:7]),
+                fields[7],
+            )
+        except (ValueError, IndexError):
+            continue
+        table[pid] = (os.path.basename(comm), ppid, start)
+    return table or None
 
 
 def _read_proc_stat(pid: int) -> tuple[str, int, str] | None:
-    """(comm, parent pid, start time) of ``pid`` from /proc, else ``ps``; None when unreadable."""
-    if not os.path.isdir("/proc/self"):
-        return _read_ps(pid)
+    """(comm, parent pid, start time) of ``pid`` from /proc (Linux), or None when unreadable."""
     try:
         comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
@@ -61,13 +75,26 @@ def _read_proc_stat(pid: int) -> tuple[str, int, str] | None:
     return comm, ppid, start
 
 
+def _has_proc() -> bool:
+    return os.path.isdir("/proc/self")
+
+
+def _process_reader() -> Callable[[int], tuple[str, int, str] | None]:
+    """Per-pid /proc reads on Linux; elsewhere one ``ps`` table read up front."""
+    if _has_proc():
+        return _read_proc_stat
+    table = _read_ps_table() or {}
+    return table.get
+
+
 def session_mark() -> dict | None:
     """``{"pid", "start"}`` of the nearest agent-session ancestor, or None when unreadable."""
+    read = _process_reader()
     pid = os.getppid()
     for _ in range(_MAX_ANCESTOR_HOPS):
         if pid <= 1:
             return None
-        info = _read_proc_stat(pid)
+        info = read(pid)
         if info is None:
             return None
         comm, ppid, start = info
