@@ -18,6 +18,7 @@ import typer
 from typer.testing import CliRunner
 
 from tests.test_cli import _launch_policy_patches
+from ucode import cli as cli_mod
 from ucode import config_io, direct_launch, metrics
 from ucode.agents import TOOL_ALIASES
 from ucode.agents import claude as claude_agent
@@ -194,6 +195,62 @@ def test_ug_launch_sets_the_marker_on_the_child_env(monkeypatch, command):
         calls["launch"].side_effect = fake_launch
         runner.invoke(app, [command])
     assert seen.get("marker") == "1"
+
+
+@pytest.mark.parametrize(("tool", "helper_agent"), [("claude", "claude-code"), ("codex", "codex")])
+def test_bare_ug_launch_counts_once_and_its_child_helper_does_not(
+    metrics_recorder, procs, monkeypatch, tool, helper_agent
+):
+    # Bare `ug` launches the managed default agent through _launch_managed_default, which the
+    # root callback's subcommand check does not see; the child's machine helper must not count.
+    monkeypatch.setenv(UCODE_LAUNCHED_BY_UG_ENV_VAR, "0")
+    managed = {"default_agent": tool, "enabled_agents": {tool: {}}}
+    monkeypatch.setattr("ucode.cli.install_databricks_cli", lambda *a, **k: None)
+    monkeypatch.setattr("ucode.cli.refresh_managed_config", lambda state, **k: (managed, False))
+    child = {}
+
+    def fake_agent(*_args, **_kwargs):
+        child["marker"] = os.environ.get(UCODE_LAUNCHED_BY_UG_ENV_VAR)
+        # The agent's own startup helper call, under ug's machine-wide file.
+        child["helper"] = CliRunner().invoke(app, MACHINE_ARGS + ["--agent", helper_agent])
+
+    with _launch_policy_patches(managed) as calls:
+        calls["launch"].side_effect = fake_agent
+        result = runner.invoke(app, [])
+    assert result.exit_code == 0, result.output
+    assert child["marker"] == "1"
+    assert child["helper"].exit_code == 0 and child["helper"].stdout == "token\n"
+    applied = _applied(metrics_recorder)
+    assert len(applied) == 1
+    assert "launch" not in applied[0][3]
+
+
+def test_launch_tool_sets_the_marker_before_the_agent_starts(monkeypatch):
+    monkeypatch.setenv(UCODE_LAUNCHED_BY_UG_ENV_VAR, "0")
+    seen = {}
+
+    def fake_start_agent(tool, **_kwargs):
+        seen["marker"] = os.environ.get(UCODE_LAUNCHED_BY_UG_ENV_VAR)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(metrics, "start_agent", fake_start_agent)
+    # _launch_tool reports the error and exits 1.
+    with pytest.raises(typer.Exit):
+        cli_mod._launch_tool("codex", cast(typer.Context, None))
+    assert seen["marker"] == "1"
+
+
+def test_launch_tool_leaves_the_marker_off_for_other_agents(monkeypatch):
+    monkeypatch.delenv(UCODE_LAUNCHED_BY_UG_ENV_VAR, raising=False)
+
+    def fake_start_agent(tool, **_kwargs):
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(metrics, "start_agent", fake_start_agent)
+    # _launch_tool reports the error and exits 1.
+    with pytest.raises(typer.Exit):
+        cli_mod._launch_tool("gemini", cast(typer.Context, None))
+    assert UCODE_LAUNCHED_BY_UG_ENV_VAR not in os.environ
 
 
 def test_ps_reader_parses_macos_output(monkeypatch):

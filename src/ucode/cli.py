@@ -5407,6 +5407,10 @@ def _launch_tool(
     previous = {}
     try:
         tool = normalize_tool(tool_name)
+        if tool in {"claude", "codex"}:
+            # The child's own `ug auth-token` calls come from this launch, which counts its own
+            # managed config; set here so bare `ug` and every other launch path are covered.
+            os.environ[UCODE_LAUNCHED_BY_UG_ENV_VAR] = "1"
         metrics.start_agent(tool, preflight_skipped=skip_preflight)
         routing_chosen = routing_already_chosen or smart_routing_config.known_version()
         previous = smart_routing_v2.apply_config(agent=tool)
