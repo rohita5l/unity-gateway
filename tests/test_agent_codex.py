@@ -4408,7 +4408,14 @@ class TestCodexManagedConfig:
         local_provider = read_toml_safe(codex.CODEX_CONFIG_PATH)["model_providers"]["Databricks"]
         assert written["model_provider"] == "Databricks"
         assert written["approval_policy"] == "on-request"
-        assert written["model_providers"]["Databricks"] == local_provider
+        managed_provider = written["model_providers"]["Databricks"]
+        # Only the machine-wide helper names its scope, so a direct `codex` launch is counted.
+        managed_args = managed_provider["auth"]["args"]
+        at = managed_args.index("--config-scope")
+        assert managed_args[at : at + 4] == ["--config-scope", "machine", "--agent", "codex"]
+        assert managed_args[:at] + managed_args[at + 4 :] == local_provider["auth"]["args"]
+        assert {**managed_provider, "auth": local_provider["auth"]} == local_provider
+        assert "--config-scope" not in local_provider["auth"]["args"]
         assert len(sudo_writes) == 1
 
     def test_invalid_managed_toml_is_not_modified(self, tmp_path, monkeypatch):

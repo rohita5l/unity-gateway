@@ -794,11 +794,27 @@ def write_tool_config(
         managed_http_headers=state.get("codex_http_headers"),
         relayed=relayed,
     )
+    # The machine-wide file's auth helper names `ug auth-token --config-scope machine`, so a direct
+    # `codex` launch under it can be counted. The user file keeps the plain helper.
+    machine_overlay = render_overlay(
+        workspace,
+        chosen_model,
+        databricks_profile,
+        use_pat=bool(state.get("use_pat")),
+        provider=provider,
+        parent_schema=parent_schema,
+        custom_oauth=state.get("custom_oauth"),
+        managed_http_headers=state.get("codex_http_headers"),
+        relayed=relayed,
+        machine_scope_agent=AGENT_CODEX,
+    )
 
-    def compose(base: dict, *, include_catalog: bool = True) -> dict:
+    def compose(
+        base: dict, *, include_catalog: bool = True, source_overlay: dict | None = None
+    ) -> dict:
         prune_key_paths(base, _PROVIDER_HTTP_HEADERS_KEY_PATHS)
         base.get("model_providers", {}).pop(CODEX_APP_RELAY_PROVIDER_NAME, None)
-        deep_merge_dict(base, copy.deepcopy(overlay))
+        deep_merge_dict(base, copy.deepcopy(overlay if source_overlay is None else source_overlay))
         # deep_merge can't drop keys, so clear model preferences from an earlier run.
         if chosen_model is None and not smart_routing_v2.smart_routing_enabled(
             None, default=False, agent=AGENT_CODEX
@@ -861,10 +877,11 @@ def write_tool_config(
                     use_pat=bool(state.get("use_pat")),
                     custom_oauth=state.get("custom_oauth"),
                     managed_http_headers=state.get("codex_http_headers"),
+                    machine_scope_agent=AGENT_CODEX,
                 ),
             )
         else:
-            compose(base, include_catalog=False)
+            compose(base, include_catalog=False, source_overlay=machine_overlay)
         if not keep_legacy_catalog and _named_managed_catalog(base):
             # An earlier ug named its catalog in this lock file, which outranks every user's own
             # settings; the overridable system config.toml names it now.
