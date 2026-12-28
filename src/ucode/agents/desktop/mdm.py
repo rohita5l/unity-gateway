@@ -225,6 +225,18 @@ def _read_policy() -> dict | None:
     return policy if isinstance(policy, dict) else None
 
 
+def policy_is_ug() -> bool:
+    """True when the machine's Desktop policy (macOS plist, Windows HKLM) was published by UG."""
+    if sys.platform == "win32":
+        from ucode.agents.desktop import mdm_windows
+
+        try:
+            return mdm_windows._read_ownership() is not None
+        except (OSError, RuntimeError):
+            return False
+    return (_read_policy() or {}).get("inferenceCredentialHelper") == str(MDM_ROOT / "ug")
+
+
 def _publish(source: Path | None, files: dict[Path, bytes | None]) -> None:
     for path in files:
         _check_machine_path(path)

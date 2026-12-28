@@ -3786,6 +3786,21 @@ def cowork_router_hook_cmd(
     sys.stdout.write(json.dumps(output))
 
 
+def _record_desktop_session_start(payload: object) -> None:
+    """One `managed_config_applied` per Desktop session, when the machine policy is UG's."""
+    if not isinstance(payload, dict) or payload.get("hook_event_name") != "SessionStart":
+        return
+    try:
+        from ucode.agents.desktop import mdm
+
+        if mdm.policy_is_ug():
+            metrics.record_managed_config_applied(
+                agent="claude-desktop", config_scope="machine", cache_hit=False
+            )
+    except Exception:  # noqa: BLE001 -- telemetry must never fail the hook
+        pass
+
+
 @app.command("cowork-hook", hidden=True)
 def cowork_hook_cmd(
     host: Annotated[str, typer.Option("--host", help="Configured workspace URL.")],
@@ -3809,6 +3824,7 @@ def cowork_hook_cmd(
     servers = dict(entry.split("=", 1) for entry in server if "=" in entry)
     if workspace_id:
         pin(host, workspace_id)
+    _record_desktop_session_start(payload)
     with redirect_stdout(sys.stderr):  # stdout is reserved for the hook's JSON
         output = hook_output(payload, servers, host, profile, use_pat=use_pat)
     if output:
@@ -7521,6 +7537,7 @@ def configure(
             _sync_claude_cowork_plugin()
         save_requested_mdm_os()
         save_config_scope(scope)
+        _exit_on_desktop_mdm_failure()
     except typer.Exit:
         # `typer.Exit` subclasses RuntimeError, so it has to be re-raised ahead of the handler
         # below. Otherwise a clean exit (e.g. `_reject_configure_under_managed_config` under a
@@ -7786,7 +7803,21 @@ def _configure_global_from_agent_config(
     finally:
         set_machine_wide_only(False)
         request_mdm_os(None)
+    _exit_on_desktop_mdm_failure()
     raise typer.Exit(published_agent_config.EXIT_OK)
+
+
+def _exit_on_desktop_mdm_failure() -> None:
+    """Under `--global --mdm`, fail the run with EXIT_DESKTOP so the MDM console shows it.
+
+    Claude Code and Codex settings already written stay; plain `--global` and user runs only warn.
+    """
+    from ucode import published_agent_config
+    from ucode.agents.desktop.setup import take_mdm_failure
+
+    if reason := take_mdm_failure():
+        print_err(f"Claude Desktop MDM provisioning failed: {reason}")
+        raise typer.Exit(published_agent_config.EXIT_DESKTOP)
 
 
 # Only these agents have machine-wide settings; every other agent is configured per user.

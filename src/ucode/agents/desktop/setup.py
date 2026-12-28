@@ -49,6 +49,7 @@ from ucode.constants import (
     MODEL_SERVICE_PARENT_SCHEMA_HEADER,
 )
 from ucode.databricks import build_tool_base_url, get_databricks_token, list_anthropic_model_catalog
+from ucode.managed_config import mdm_os_requested
 from ucode.managed_files import (
     OS,
     ManagedFileWriteUnavailable,
@@ -75,8 +76,27 @@ from ucode.string_utils import (
 from ucode.ui import print_kv, print_note, print_success, print_warning
 from ucode.workspace import workspace_headers, workspace_id_args
 
+_mdm_failure: str | None = None
+
+
+def take_mdm_failure() -> str | None:
+    """The one-line reason Desktop MDM provisioning failed in this run, cleared on read."""
+    global _mdm_failure
+    reason, _mdm_failure = _mdm_failure, None
+    return reason
+
+
+def _record_desktop_outcome(outcome: str) -> None:
+    from ucode import metrics
+
+    metrics.record_managed_config_applied(
+        agent="claude-desktop", config_scope="machine", cache_hit=False, outcome=outcome
+    )
+
 
 def configure_claude_desktop(state: dict, *, parent_schema: str | None = None) -> None:
+    global _mdm_failure
+    _mdm_failure = None
     if sys.platform not in ("darwin", "win32", "linux"):
         return
     try:
@@ -94,6 +114,7 @@ def configure_claude_desktop(state: dict, *, parent_schema: str | None = None) -
                 )
             mdm.configure(state["workspace"], state.get("profile"))
             if not is_dry_run():
+                _record_desktop_outcome("applied")
                 print_success(
                     "Claude Desktop MDM deployment configured. Restart Desktop and open new sessions; users authenticate with their own credentials."
                 )
@@ -104,6 +125,10 @@ def configure_claude_desktop(state: dict, *, parent_schema: str | None = None) -
         _configure_claude_desktop_user_level(state, parent_schema=parent_schema)
     except Exception as exc:  # noqa: BLE001 -- Desktop must not block Claude Code setup
         print_warning(f"Could not configure Claude Desktop: {exc}. Claude Code setup is unchanged.")
+        if machine_wide_only() and not is_dry_run():
+            _record_desktop_outcome("failed")
+            if mdm_os_requested():
+                _mdm_failure = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
 
 
 def configure_claude_code_plugin(mcp_servers: list[dict]) -> None:

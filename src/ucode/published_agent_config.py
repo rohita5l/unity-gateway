@@ -120,6 +120,8 @@ EXIT_PRIVILEGES = 3
 EXIT_FETCH = 4
 EXIT_NO_CONFIG = 5
 EXIT_WRITE = 6
+# `--global --mdm` only: Claude Desktop provisioning failed; Claude Code/Codex settings stay applied.
+EXIT_DESKTOP = 7
 
 
 class ManagedRunError(RuntimeError):

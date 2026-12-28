@@ -9,8 +9,13 @@ They must be owned by Administrators, SYSTEM, or TrustedInstaller, readable/exec
 by device users, and writable only by administrators. Links and reparse-point output
 paths are rejected. UG validates existing installations; it does not install shared runtimes.
 
-An explicit enabled-agent list excluding Claude, a configuration fetch error, or a failed
-publication skips Desktop with a warning; as on macOS, configure continues and exits normally.
+An explicit enabled-agent list excluding Claude skips Desktop with a warning. Under
+`--global --mdm`, a configuration fetch error or a failed publication prints the reason on
+stderr and exits 7 (`EXIT_DESKTOP`) after Claude Code and Codex are configured; those settings
+stay applied. The macOS and Windows provisioning scripts finish and pass 7 through, so Jamf or
+Intune marks the machine failed. Rerun after fixing the error. Plain `--global` and user
+configure only warn and exit 0. Each Desktop session start counts `managed_config_applied`
+(`agent=claude-desktop`, `config_scope=machine`) while UG's policy is installed.
 Dedicated workspace hostnames and normal Databricks OAuth are required; PAT/custom OAuth
 deployment remains unsupported.
 Already completed CLI/file changes can remain after a later component fails; rerun configure

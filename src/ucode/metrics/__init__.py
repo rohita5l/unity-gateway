@@ -120,6 +120,7 @@ STRING_LABELS = frozenset(
         "phase",
         "operation",
         "error_code",
+        "outcome",
     }
 )
 BOOL_LABELS = frozenset(
@@ -443,9 +444,23 @@ def record(name: str, value: float | int, *, workspace: str | None = None, **lab
             pass
 
 
-def record_managed_config_applied(*, agent: str, config_scope: str, cache_hit: bool) -> None:
-    """Count one agent launch that applied a stored managed config (``MANAGED_CONFIG_APPLIED``)."""
-    record(MANAGED_CONFIG_APPLIED, 1, agent=agent, config_scope=config_scope, cache_hit=cache_hit)
+def record_managed_config_applied(
+    *, agent: str, config_scope: str, cache_hit: bool, outcome: str | None = None
+) -> None:
+    """Count one agent launch that applied a stored managed config (``MANAGED_CONFIG_APPLIED``).
+
+    ``outcome`` ("applied" or "failed") is set by callers that can fail visibly, such as Desktop
+    MDM provisioning; launches omit it. ``cache_hit`` is False for callers that read no saved copy.
+    """
+    labels = {"outcome": outcome} if outcome is not None else {}
+    record(
+        MANAGED_CONFIG_APPLIED,
+        1,
+        agent=agent,
+        config_scope=config_scope,
+        cache_hit=cache_hit,
+        **labels,
+    )
 
 
 @_best_effort
