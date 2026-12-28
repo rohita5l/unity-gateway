@@ -108,6 +108,7 @@ STRING_LABELS = frozenset(
     {
         "command",
         "agent",
+        "launch",
         "dependency",
         "action",
         "token_source",
@@ -443,9 +444,18 @@ def record(name: str, value: float | int, *, workspace: str | None = None, **lab
             pass
 
 
-def record_managed_config_applied(*, agent: str, config_scope: str, cache_hit: bool) -> None:
-    """Count one agent launch that applied a stored managed config (``MANAGED_CONFIG_APPLIED``)."""
-    record(MANAGED_CONFIG_APPLIED, 1, agent=agent, config_scope=config_scope, cache_hit=cache_hit)
+def record_managed_config_applied(
+    *, agent: str, config_scope: str, cache_hit: bool, launch: str | None = None
+) -> None:
+    """Count one agent launch that applied a stored managed config (``MANAGED_CONFIG_APPLIED``).
+
+    ``launch`` names how the agent started (``direct`` for a helper call from an agent that ug did
+    not launch); omitted, the sample has no ``launch`` label.
+    """
+    labels: dict[str, Any] = {"agent": agent, "config_scope": config_scope, "cache_hit": cache_hit}
+    if launch is not None:
+        labels["launch"] = launch
+    record(MANAGED_CONFIG_APPLIED, 1, **labels)
 
 
 @_best_effort

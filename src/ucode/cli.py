@@ -87,6 +87,7 @@ from ucode.constants import (
     ISAAC_OMNI_LAUNCH_MODE,
     MANAGED_MODEL_SOURCE_EXPANSIONS_STATE_KEY,
     SMART_ROUTING_ENV_KEYS,
+    UCODE_LAUNCHED_BY_UG_ENV_VAR,
     UG_HEADERS_ENV_VAR,
 )
 from ucode.custom_oauth import (
@@ -3900,6 +3901,18 @@ def auth_token_cmd(
             help="Comma-separated OAuth scopes for the custom client.",
         ),
     ] = None,
+    config_scope_flag: Annotated[
+        str | None,
+        typer.Option(
+            "--config-scope",
+            hidden=True,
+            help="`machine` when the helper is written into ug's machine-wide agent file.",
+        ),
+    ] = None,
+    agent_flag: Annotated[
+        str | None,
+        typer.Option("--agent", hidden=True, help="Agent the machine-wide helper serves."),
+    ] = None,
 ) -> None:
     """Print a Databricks bearer token to stdout, then exit.
 
@@ -3998,6 +4011,30 @@ def auth_token_cmd(
     # Write the bare token (with trailing newline) to stdout — nothing else may
     # land on stdout or the consuming agent will treat it as part of the token.
     sys.stdout.write(token + "\n")
+    sys.stdout.flush()
+    _record_direct_managed_launch(config_scope_flag, agent_flag)
+
+
+def _record_direct_managed_launch(config_scope_flag: str | None, agent_flag: str | None) -> None:
+    """Count a direct agent session that runs under ug's machine-wide file, once per session.
+
+    Runs after the token is written and never fails the helper: a stamp or telemetry error is
+    swallowed, and nothing here writes to stdout.
+    """
+    try:
+        from ucode import direct_launch
+
+        if not direct_launch.should_emit(agent_flag, config_scope_flag):
+            return
+        metrics.record_managed_config_applied(
+            agent=agent_flag or "",
+            config_scope="machine",
+            cache_hit=False,
+            launch="direct",
+        )
+        metrics.flush()
+    except Exception:
+        return
 
 
 @app.command("otel-proxy", hidden=True)
@@ -6274,6 +6311,9 @@ def default(
             os.environ[UG_HEADERS_ENV_VAR] = merged
         else:
             os.environ.pop(UG_HEADERS_ENV_VAR, None)
+    if ctx.invoked_subcommand in {"claude", "codex"}:
+        # The child agent's own `ug auth-token` calls come from ug's launch, not a direct session.
+        os.environ[UCODE_LAUNCHED_BY_UG_ENV_VAR] = "1"
     if ctx.invoked_subcommand != "revert":
         set_config_scope(load_config_scope())
     ctx.call_on_close(export_mdm_os())

@@ -1,0 +1,192 @@
+"""`managed_config_applied` for direct Claude Code and Codex sessions under ug's machine-wide file.
+
+The machine-wide helper is `ug auth-token --config-scope machine --agent <agent>`. Each agent
+session calls it at startup and on every refresh; one count per session, never per call.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import date
+from unittest.mock import patch
+
+import pytest
+from typer.testing import CliRunner
+
+from tests.test_cli import _launch_policy_patches
+from ucode import config_io, direct_launch, metrics
+from ucode.agents import claude as claude_agent
+from ucode.agents import codex as codex_agent
+from ucode.cli import app
+from ucode.constants import UCODE_LAUNCHED_BY_UG_ENV_VAR
+
+runner = CliRunner()
+WORKSPACE = "https://dbc-test.cloud.databricks.com"
+MACHINE_ARGS = ["auth-token", "--host", WORKSPACE, "--config-scope", "machine"]
+
+
+@pytest.fixture(autouse=True)
+def _ucode_home(tmp_path, monkeypatch):
+    home = tmp_path / ".ucode"
+    monkeypatch.setattr(config_io, "APP_DIR", home)
+    monkeypatch.delenv(UCODE_LAUNCHED_BY_UG_ENV_VAR, raising=False)
+    monkeypatch.delenv("DATABRICKS_BEARER", raising=False)
+    return home
+
+
+@pytest.fixture
+def procs(monkeypatch):
+    """A fake /proc table: pid -> (comm, ppid, start). Set ``procs.parent`` to the caller's pid."""
+
+    class Procs:
+        table: dict = {}
+        parent: int | None = 100
+
+    state = Procs()
+    monkeypatch.setattr(direct_launch, "_read_proc_stat", lambda pid: state.table.get(pid))
+    monkeypatch.setattr(direct_launch.os, "getppid", lambda: state.parent)
+    state.table = {
+        100: ("sh", 101, "1"),
+        101: ("claude", 1, "5551"),
+    }
+    return state
+
+
+def _auth_token(args=MACHINE_ARGS):
+    with (
+        patch("ucode.cli.load_state", return_value={"workspace": WORKSPACE}),
+        patch("ucode.cli.get_databricks_token", return_value="tok-123") as fetch,
+    ):
+        result = runner.invoke(app, args)
+    return result, fetch
+
+
+def _applied(recorder):
+    return [p for p in recorder.pending if p[1] == metrics.MANAGED_CONFIG_APPLIED]
+
+
+def test_one_emit_per_session_across_startup_and_refreshes(metrics_recorder, procs):
+    results = [_auth_token(MACHINE_ARGS + ["--agent", "claude-code"])[0] for _ in range(4)]
+    assert all(r.exit_code == 0 and r.stdout == "tok-123\n" for r in results)
+    applied = _applied(metrics_recorder)
+    assert len(applied) == 1
+    _ws, _name, value, labels = applied[0]
+    assert value == 1
+    assert labels["agent"] == "claude-code"
+    assert labels["config_scope"] == "machine"
+    assert labels["launch"] == "direct"
+
+
+def test_new_session_with_a_new_start_time_emits_again(metrics_recorder, procs):
+    args = MACHINE_ARGS + ["--agent", "claude-code"]
+    _auth_token(args)
+    _auth_token(args)
+    procs.table[101] = ("claude", 1, "9999")  # same pid reused by a later session
+    _auth_token(args)
+    _auth_token(args)
+    assert len(_applied(metrics_recorder)) == 2
+
+
+def test_each_agent_counts_its_own_session(metrics_recorder, procs):
+    _auth_token(MACHINE_ARGS + ["--agent", "claude-code"])
+    _auth_token(MACHINE_ARGS + ["--agent", "codex"])
+    agents = sorted(p[3]["agent"] for p in _applied(metrics_recorder))
+    assert agents == ["claude-code", "codex"]
+
+
+def test_no_emit_inside_a_ug_launch(metrics_recorder, procs, monkeypatch):
+    monkeypatch.setenv(UCODE_LAUNCHED_BY_UG_ENV_VAR, "1")
+    result, _ = _auth_token(MACHINE_ARGS + ["--agent", "codex"])
+    assert result.exit_code == 0 and result.stdout == "tok-123\n"
+    assert _applied(metrics_recorder) == []
+
+
+def test_no_emit_for_a_user_scope_helper_call(metrics_recorder, procs):
+    result, _ = _auth_token(["auth-token", "--host", WORKSPACE, "--agent", "claude-code"])
+    assert result.exit_code == 0
+    assert _applied(metrics_recorder) == []
+
+
+def test_day_fallback_when_the_ancestor_is_unreadable(metrics_recorder, procs, monkeypatch):
+    # The caller's parent is init: no agent ancestor can be read, so the day is the key.
+    procs.parent = 1
+    day = {"value": date(2026, 12, 28)}
+
+    class FakeDate:
+        @staticmethod
+        def today():
+            return day["value"]
+
+    monkeypatch.setattr(direct_launch, "date", FakeDate)
+    args = MACHINE_ARGS + ["--agent", "codex"]
+    for _ in range(3):
+        _auth_token(args)
+    assert len(_applied(metrics_recorder)) == 1
+    day["value"] = date(2026, 12, 29)
+    _auth_token(args)
+    assert len(_applied(metrics_recorder)) == 2
+
+
+def test_token_is_printed_when_telemetry_raises(metrics_recorder, procs, monkeypatch):
+    def boom(**_kwargs):
+        raise RuntimeError("telemetry down")
+
+    monkeypatch.setattr(metrics, "record_managed_config_applied", boom)
+    result, _ = _auth_token(MACHINE_ARGS + ["--agent", "claude-code"])
+    assert result.exit_code == 0
+    assert result.stdout == "tok-123\n"
+
+
+def test_token_is_printed_when_ucode_home_is_not_writable(
+    metrics_recorder, procs, tmp_path, monkeypatch
+):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(config_io, "APP_DIR", blocker / ".ucode")  # mkdir under a file fails
+    result, _ = _auth_token(MACHINE_ARGS + ["--agent", "codex"])
+    assert result.exit_code == 0
+    assert result.stdout == "tok-123\n"
+    assert _applied(metrics_recorder) == []
+
+
+def test_stamp_file_is_written_under_ucode_home(metrics_recorder, procs, _ucode_home):
+    _auth_token(MACHINE_ARGS + ["--agent", "codex"])
+    stamp = json.loads((_ucode_home / direct_launch.STAMP_FILE_NAME).read_text(encoding="utf-8"))
+    assert stamp["codex"] == [{"pid": 101, "start": "5551"}]
+
+
+def test_claude_machine_helper_names_the_machine_scope():
+    machine = claude_agent._api_key_helper(
+        WORKSPACE, profile=None, use_pat=False, custom_oauth=None, machine_scope_agent="claude-code"
+    )
+    user = claude_agent._api_key_helper(WORKSPACE, profile=None, use_pat=False, custom_oauth=None)
+    assert "--config-scope machine" in machine
+    assert "--agent claude-code" in machine
+    assert "--config-scope" not in user
+
+
+def test_codex_machine_helper_names_the_machine_scope():
+    machine = codex_agent.render_overlay(WORKSPACE, machine_scope_agent="codex")
+    user = codex_agent.render_overlay(WORKSPACE)
+    name = codex_agent.CODEX_MODEL_PROVIDER_NAME
+    machine_args = machine["model_providers"][name]["auth"]["args"]
+    user_args = user["model_providers"][name]["auth"]["args"]
+    assert machine_args[machine_args.index("--config-scope") + 1] == "machine"
+    assert machine_args[machine_args.index("--agent") + 1] == "codex"
+    assert "--config-scope" not in user_args
+
+
+@pytest.mark.parametrize("command", ["claude", "codex"])
+def test_ug_launch_sets_the_marker_on_the_child_env(monkeypatch, command):
+    # Set first so monkeypatch restores the variable after the root callback writes it.
+    monkeypatch.setenv(UCODE_LAUNCHED_BY_UG_ENV_VAR, "0")
+    seen = {}
+
+    def fake_launch(*_args, **_kwargs):
+        seen["marker"] = os.environ.get(UCODE_LAUNCHED_BY_UG_ENV_VAR)
+
+    with _launch_policy_patches(None) as calls:
+        calls["launch"].side_effect = fake_launch
+        runner.invoke(app, [command])
+    assert seen.get("marker") == "1"
