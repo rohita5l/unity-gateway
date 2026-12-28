@@ -2174,7 +2174,7 @@ def write_tool_config(
     )
     # The machine-wide file's helper names `ug auth-token --config-scope machine`, so a direct
     # launch under it can be counted. The user file keeps the plain helper.
-    machine_overlay = overlay
+    machine_overlay: dict = overlay
     if "apiKeyHelper" in overlay:
         machine_overlay = {
             **overlay,

@@ -9,13 +9,17 @@ from __future__ import annotations
 import json
 import os
 from datetime import date
+from typing import cast
 from unittest.mock import patch
 
+import click
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from tests.test_cli import _launch_policy_patches
 from ucode import config_io, direct_launch, metrics
+from ucode.agents import TOOL_ALIASES
 from ucode.agents import claude as claude_agent
 from ucode.agents import codex as codex_agent
 from ucode.cli import app
@@ -213,3 +217,31 @@ def test_ps_reader_unreadable_returns_none(monkeypatch):
 def test_ps_reader_on_this_box_finds_a_real_parent():
     info = direct_launch._read_ps(os.getpid())
     assert info is not None and info[1] == os.getppid()
+
+
+_LAUNCH_COMMANDS = sorted(
+    name
+    for name in cast(click.Group, typer.main.get_command(app)).commands
+    if TOOL_ALIASES.get(name) in {"claude", "codex"}
+)
+
+
+def test_every_claude_and_codex_launch_command_is_covered():
+    # Other TOOL_ALIASES names (claude-code, ...) are `--agent` values, not launch commands.
+    assert _LAUNCH_COMMANDS == ["claude", "codex"]
+
+
+@pytest.mark.parametrize("alias", _LAUNCH_COMMANDS)
+def test_root_callback_sets_the_marker_for_every_claude_and_codex_alias(monkeypatch, alias):
+    # `--help` stops at the subcommand, after the root callback has run for it.
+    monkeypatch.setenv(UCODE_LAUNCHED_BY_UG_ENV_VAR, "0")
+    with _launch_policy_patches(None):
+        runner.invoke(app, [alias, "--help"])
+    assert os.environ.get(UCODE_LAUNCHED_BY_UG_ENV_VAR) == "1"
+
+
+def test_root_callback_leaves_the_marker_off_for_other_commands(monkeypatch):
+    monkeypatch.delenv(UCODE_LAUNCHED_BY_UG_ENV_VAR, raising=False)
+    with _launch_policy_patches(None):
+        runner.invoke(app, ["auth-token", "--help"])
+    assert UCODE_LAUNCHED_BY_UG_ENV_VAR not in os.environ
