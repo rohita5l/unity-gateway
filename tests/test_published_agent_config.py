@@ -223,7 +223,10 @@ class TestClaudeFile:
         )
         composed = machine.build_claude(manifest, WS, {"slack": claude.managed_mcp_entry("u")})
         doc = composed.doc
-        assert doc["apiKeyHelper"] == f"{UG} auth-token --host {WS}"
+        assert (
+            doc["apiKeyHelper"]
+            == f"{UG} auth-token --host {WS} --config-scope machine --agent claude-code"
+        )
         env = doc["env"]
         assert env["ANTHROPIC_BASE_URL"] == f"{WS}/ai-gateway/anthropic"
         assert "X-Team: eng" in env["ANTHROPIC_CUSTOM_HEADERS"]
@@ -412,7 +415,16 @@ class TestCodexFiles:
         provider = req["model_providers"]["Databricks"]
         assert provider["base_url"] == f"{WS}/ai-gateway/codex/v1"
         assert provider["auth"]["command"] == UG
-        assert provider["auth"]["args"] == ["auth-token", "--host", WS, "--browser-login"]
+        assert provider["auth"]["args"] == [
+            "auth-token",
+            "--host",
+            WS,
+            "--config-scope",
+            "machine",
+            "--agent",
+            "codex",
+            "--browser-login",
+        ]
         assert provider["http_headers"]["X-Team"] == "eng"
         assert provider["env_http_headers"] == codex._LAUNCH_ROUTING_HEADER_ENV_VARS
         for header in codex._LAUNCH_ROUTING_HEADER_ENV_VARS:

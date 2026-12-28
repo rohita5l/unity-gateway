@@ -99,13 +99,15 @@ def create_custom_oauth_config(
     }
 
 
-def build_custom_auth_token_argv(workspace: str, config: CustomOAuthConfig) -> list[str]:
+def build_custom_auth_token_argv(
+    workspace: str, config: CustomOAuthConfig, *, machine_scope_agent: str | None = None
+) -> list[str]:
     # The CLI flow authenticates and persists a dedicated profile before the
     # agent starts. Token refresh only needs that profile; client metadata,
     # redirect URL, and scopes are setup-time inputs and should not be copied
     # into every persisted agent helper command.
     if profile := config.get("profile"):
-        return build_auth_token_argv(workspace, profile)
+        return build_auth_token_argv(workspace, profile, machine_scope_agent=machine_scope_agent)
     normalized = create_custom_oauth_config(
         config["client_id"], config["scopes"], config["redirect_url"]
     )
@@ -117,11 +119,20 @@ def build_custom_auth_token_argv(workspace: str, config: CustomOAuthConfig) -> l
         normalized["redirect_url"],
         "--scopes",
         ",".join(normalized["scopes"]),
+        *(
+            ["--config-scope", "machine", "--agent", machine_scope_agent]
+            if machine_scope_agent
+            else []
+        ),
     ]
 
 
-def build_custom_auth_shell_command(workspace: str, config: CustomOAuthConfig) -> str:
-    return shell_command(build_custom_auth_token_argv(workspace, config))
+def build_custom_auth_shell_command(
+    workspace: str, config: CustomOAuthConfig, *, machine_scope_agent: str | None = None
+) -> str:
+    return shell_command(
+        build_custom_auth_token_argv(workspace, config, machine_scope_agent=machine_scope_agent)
+    )
 
 
 def state_cli_profile(state: dict) -> str | None:

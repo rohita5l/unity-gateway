@@ -4150,7 +4150,10 @@ class TestWriteToolConfigManagedSettings:
 
         assert len(managed_writes) == 1
         written = json.loads(managed_writes[0][1])
-        assert written["apiKeyHelper"] == private_writes[0][1]["apiKeyHelper"]
+        # The machine-wide helper names its scope; the user file's helper does not.
+        assert written["apiKeyHelper"] == (
+            private_writes[0][1]["apiKeyHelper"] + " --config-scope machine --agent claude-code"
+        )
         assert written["env"]["ANTHROPIC_BASE_URL"] == f"{WS}/ai-gateway/anthropic"
         assert written["env"]["ISAAC_ONLY"] == "keep"
         assert "Read(secret.txt)" in written["permissions"]["deny"]

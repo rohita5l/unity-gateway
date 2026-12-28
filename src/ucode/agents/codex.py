@@ -316,11 +316,19 @@ def _provider_block(
     custom_oauth: CustomOAuthConfig | None = None,
     managed_http_headers: dict[str, str] | None = None,
     relayed: bool = False,
+    machine_scope_agent: str | None = None,
 ) -> dict:
     if custom_oauth:
-        auth_argv = build_custom_auth_token_argv(workspace, custom_oauth)
+        auth_argv = build_custom_auth_token_argv(
+            workspace, custom_oauth, machine_scope_agent=machine_scope_agent
+        )
     else:
-        auth_argv = build_auth_token_argv(workspace, databricks_profile, use_pat=use_pat)
+        auth_argv = build_auth_token_argv(
+            workspace,
+            databricks_profile,
+            use_pat=use_pat,
+            machine_scope_agent=machine_scope_agent,
+        )
         if not use_pat:
             # Desktop helpers have no terminal for interactive sign-in.
             auth_argv.append("--browser-login")
@@ -374,6 +382,7 @@ def render_overlay(
     custom_oauth: CustomOAuthConfig | None = None,
     managed_http_headers: dict[str, str] | None = None,
     relayed: bool = False,
+    machine_scope_agent: str | None = None,
 ) -> dict:
     provider_name = CODEX_APP_RELAY_PROVIDER_NAME if relayed else CODEX_MODEL_PROVIDER_NAME
     overlay: dict = {"model_provider": provider_name}
@@ -389,6 +398,7 @@ def render_overlay(
             custom_oauth=custom_oauth,
             managed_http_headers=managed_http_headers,
             relayed=relayed,
+            machine_scope_agent=machine_scope_agent,
         ),
     }
     return overlay

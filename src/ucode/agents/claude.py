@@ -176,6 +176,8 @@ from .request_tags import request_tags_header_value
 GATEWAY_MODEL_DISCOVERY_ENV_VAR = "ENABLE_CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY"
 # If set, Claude Code launches in headless mode instead of the interactive login flow.
 CLAUDE_CODE_OAUTH_TOKEN_ENV_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
+# `ug auth-token --agent` label for the machine-wide apiKeyHelper (matches the metric's agent label).
+CLAUDE_CODE_MACHINE_AGENT = "claude-code"
 CLAUDE_RELAY_BASE_URL = f"http://{LOOPBACK_HOST}:{CLAUDE_RELAY_FIXED_PORT}{CLAUDE_RELAY_PATH}"
 # The session's configured default model, empty when none resolves: the recipe mod reads it
 # to tell a ug launch from a foreign one and to report `default_model` for it.
@@ -893,6 +895,24 @@ def _claude_request_headers(
     )
 
 
+def _api_key_helper(
+    workspace: str,
+    *,
+    profile: str | None,
+    use_pat: bool,
+    custom_oauth: CustomOAuthConfig | None,
+    machine_scope_agent: str | None = None,
+) -> str:
+    """Claude Code's `apiKeyHelper` command. Machine-wide writes pass `machine_scope_agent`."""
+    if custom_oauth:
+        return build_custom_auth_shell_command(
+            workspace, custom_oauth, machine_scope_agent=machine_scope_agent
+        )
+    return build_auth_shell_command(
+        workspace, profile, use_pat=use_pat, machine_scope_agent=machine_scope_agent
+    )
+
+
 def render_overlay(
     workspace: str,
     model: str | None,
@@ -1005,10 +1025,9 @@ def render_overlay(
     if relayed:
         keys = [["env", k] for k in env]
     else:
-        if custom_oauth:
-            overlay["apiKeyHelper"] = build_custom_auth_shell_command(workspace, custom_oauth)
-        else:
-            overlay["apiKeyHelper"] = build_auth_shell_command(workspace, profile, use_pat=use_pat)
+        overlay["apiKeyHelper"] = _api_key_helper(
+            workspace, profile=profile, use_pat=use_pat, custom_oauth=custom_oauth
+        )
         keys = [["apiKeyHelper"]] + [["env", k] for k in env]
 
     # Disable Claude Code's built-in WebSearch: it declares Anthropic's hosted
@@ -2153,6 +2172,20 @@ def write_tool_config(
         picker_catalog=picker_catalog,
         managed_http_headers=state.get("claude_http_headers"),
     )
+    # The machine-wide file's helper names `ug auth-token --config-scope machine`, so a direct
+    # launch under it can be counted. The user file keeps the plain helper.
+    machine_overlay = overlay
+    if "apiKeyHelper" in overlay:
+        machine_overlay = {
+            **overlay,
+            "apiKeyHelper": _api_key_helper(
+                state["workspace"],
+                profile=state.get("profile"),
+                use_pat=bool(state.get("use_pat")),
+                custom_oauth=state.get("custom_oauth"),
+                machine_scope_agent=CLAUDE_CODE_MACHINE_AGENT,
+            ),
+        }
     source_scoped_defaults = bool((provider or parent_schema) and coding_agent_config_defaults)
     family_defaults = get_family_defaults(
         state, managed_config=managed_config_present, provider=provider, parent_schema=parent_schema
@@ -2205,7 +2238,9 @@ def write_tool_config(
             base_env.get(ANTHROPIC_CUSTOM_HEADERS_ENV_KEY) if isinstance(base_env, dict) else None
         )
         # Copy the overlay per file so merging into one base cannot affect the other.
-        overlay_for_merge = copy.deepcopy(overlay)
+        overlay_for_merge = copy.deepcopy(
+            machine_overlay if managed_settings_snapshots is not None else overlay
+        )
         # With tracing off ug writes no trace settings and withdraws its own leftovers below,
         # so its token-injecting helper can never stay paired with someone else's collector.
         managed_tracing_off = (

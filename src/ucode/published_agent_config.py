@@ -228,6 +228,15 @@ def claude_ug_values(
         otel_tracing=managed_otel_tracing_enabled(manifest, "claude"),
         managed_http_headers=_http_headers(manifest, "claude"),
     )
+    if "apiKeyHelper" in overlay:
+        # Machine-wide helper: names the machine scope so a direct launch can be counted.
+        overlay["apiKeyHelper"] = claude_agent._api_key_helper(
+            workspace,
+            profile=None,
+            use_pat=False,
+            custom_oauth=None,
+            machine_scope_agent=claude_agent.CLAUDE_CODE_MACHINE_AGENT,
+        )
     env = overlay["env"]
     # These are UG defaults the admin may override; the table supplies their values.
     for entry in ownership.entries_by_class(
@@ -325,6 +334,7 @@ def codex_requirements_ug_values(
             parent_schema=parent_schema,
             custom_oauth=custom_oauth,
             managed_http_headers=_http_headers(manifest, "codex"),
+            machine_scope_agent="codex",
         )
         provider_block = overlay["model_providers"][codex_agent.CODEX_MODEL_PROVIDER_NAME]
         routing = codex_agent._LAUNCH_ROUTING_HEADER_ENV_VARS

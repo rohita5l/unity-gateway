@@ -2700,7 +2700,11 @@ def windows_ug_exe(ug: str, launcher: str | None) -> str | None:
 
 
 def build_auth_token_argv(
-    workspace: str, profile: str | None = None, *, use_pat: bool = False
+    workspace: str,
+    profile: str | None = None,
+    *,
+    use_pat: bool = False,
+    machine_scope_agent: str | None = None,
 ) -> list[str]:
     """Argv for the cross-platform token helper: `ug auth-token ...`.
 
@@ -2714,6 +2718,9 @@ def build_auth_token_argv(
         argv += ["--profile", profile]
     if use_pat:
         argv.append("--use-pat")
+    if machine_scope_agent:
+        # Written only into ug's machine-wide files: lets `auth-token` count a direct launch.
+        argv += ["--config-scope", "machine", "--agent", machine_scope_agent]
     return argv
 
 
@@ -2741,7 +2748,11 @@ def build_mcp_proxy_argv(
 
 
 def build_auth_shell_command(
-    workspace: str, profile: str | None = None, *, use_pat: bool = False
+    workspace: str,
+    profile: str | None = None,
+    *,
+    use_pat: bool = False,
+    machine_scope_agent: str | None = None,
 ) -> str:
     """Single-line, shell-quoted form of :func:`build_auth_token_argv`.
 
@@ -2749,7 +2760,9 @@ def build_auth_shell_command(
     `apiKeyHelper`). On every platform this resolves to the `ug auth-token`
     executable rather than a POSIX shell pipeline, so no `sh`/`jq` is required."""
     return subprocess_cross_os.shell_command(
-        build_auth_token_argv(workspace, profile, use_pat=use_pat)
+        build_auth_token_argv(
+            workspace, profile, use_pat=use_pat, machine_scope_agent=machine_scope_agent
+        )
     )
 
 
