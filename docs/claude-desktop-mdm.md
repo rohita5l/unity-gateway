@@ -13,7 +13,8 @@ An explicit enabled-agent list excluding Claude skips Desktop with a warning. Un
 `--global --mdm`, a configuration fetch error or a failed publication prints the reason on
 stderr and exits 7 (`EXIT_DESKTOP`) after Claude Code and Codex are configured; those settings
 stay applied. The macOS and Windows provisioning scripts finish and pass 7 through, so Jamf or
-Intune marks the machine failed. Rerun after fixing the error. Plain `--global` and user
+Intune marks the machine failed. Setups UG can never support (PAT/custom OAuth, a shared workspace host) only warn, exit 0 and
+count `outcome=unsupported`. Rerun after fixing the error. Plain `--global` and user
 configure only warn and exit 0. Each Desktop session start counts `managed_config_applied`
 (`agent=claude-desktop`, `config_scope=machine`) while UG's policy is installed.
 Dedicated workspace hostnames and normal Databricks OAuth are required; PAT/custom OAuth

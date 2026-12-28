@@ -156,3 +156,79 @@ def test_windows_script_passes_the_desktop_exit_code_through():
     # The exit comes after the aliases and before the completion record.
     assert text.index("exit $desktopExit") < text.index("provisioned.json")
     assert text.index("Update-AgentProfile $text $block") < text.index("exit $desktopExit")
+
+
+@pytest.fixture
+def published_run(monkeypatch, tmp_path, metrics_recorder):
+    """The stored-config path: a published config is fetched, Claude Code's file is written."""
+
+    settings = tmp_path / "claude-settings.json"
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_setup.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "current_os", lambda: managed_files.OS.MACOS)
+    monkeypatch.setattr(cli, "_require_shared_installation", lambda: None)
+    monkeypatch.setattr(cli, "install_databricks_cli", lambda **_k: None)
+    monkeypatch.setattr(cli, "install_tool_binary", lambda *_a, **_k: True)
+    monkeypatch.setattr(cli.claude_agent, "auto_configuration_enabled", lambda: True)
+    monkeypatch.setattr(published_agent_config, "sign_in", lambda *a, **k: "token")
+    monkeypatch.setattr(
+        published_agent_config,
+        "fetch_published",
+        lambda *a, **k: {"enabled_agents": [{"agent": "CODING_AGENT_CLAUDE_CODE", "config": {}}]},
+    )
+    monkeypatch.setattr(published_agent_config, "check_privileges", lambda: None)
+    monkeypatch.setattr(
+        published_agent_config, "run", lambda **_k: settings.write_text('{"configured": true}')
+    )
+
+    def run(workspace=WORKSPACE, *flags):
+        return CliRunner().invoke(
+            cli.app, ["configure", "--agent", "claude", "--workspace", workspace, *flags]
+        )
+
+    return run, settings
+
+
+@pytest.mark.parametrize("mdm_flag", [True, False])
+def test_published_config_desktop_failure(monkeypatch, published_run, metrics_recorder, mdm_flag):
+    run, settings = published_run
+    monkeypatch.setattr(mdm, "configure", Mock(side_effect=RuntimeError("publish failed")))
+    result = run(WORKSPACE, "--global", *(["--mdm"] if mdm_flag else []))
+    assert result.exit_code == (published_agent_config.EXIT_DESKTOP if mdm_flag else 0), (
+        result.output
+    )
+    assert settings.read_text() == '{"configured": true}'
+    assert [a["outcome"] for a in _applied(metrics_recorder)] == ["failed"]
+    if mdm_flag:
+        assert "publish failed" in " ".join(result.output.split())
+
+
+def test_shared_host_is_unsupported(monkeypatch, merge_run, metrics_recorder):
+    run, _settings = merge_run
+    monkeypatch.setattr(mdm, "validate_mdm_execution", lambda: None)
+    monkeypatch.setattr(managed_files, "managed_settings_skipped", lambda: False)
+
+    def configure_workspace(*args, **kwargs):
+        desktop_setup.configure_claude_desktop({"workspace": "https://shared.example?w=123"})
+        return 0
+
+    monkeypatch.setattr(cli, "_configure_workspace_command", configure_workspace)
+    result = run("--global", "--mdm")
+    assert result.exit_code == 0, result.output
+    assert "dedicated workspace hostname" in " ".join(result.output.split())
+    assert [a["outcome"] for a in _applied(metrics_recorder)] == ["unsupported"]
+
+
+@pytest.mark.parametrize("state", [{"use_pat": True}, {"custom_oauth": True}])
+def test_pat_and_custom_oauth_are_unsupported(monkeypatch, merge_run, metrics_recorder, state):
+    run, _settings = merge_run
+
+    def configure_workspace(*args, **kwargs):
+        desktop_setup.configure_claude_desktop({"workspace": WORKSPACE, **state})
+        return 0
+
+    monkeypatch.setattr(cli, "_configure_workspace_command", configure_workspace)
+    result = run("--global", "--mdm")
+    assert result.exit_code == 0, result.output
+    assert "PAT/custom OAuth" in " ".join(result.output.split())
+    assert [a["outcome"] for a in _applied(metrics_recorder)] == ["unsupported"]

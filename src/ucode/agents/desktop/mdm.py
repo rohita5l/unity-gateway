@@ -317,7 +317,9 @@ def _download_skills(workspace: str, token: str, selector: dict, destination: Pa
 
 def require_dedicated_workspace(workspace: str) -> None:
     if split_workspace_key(workspace)[1] is not None or workspace_id_args(workspace):
-        raise RuntimeError("Desktop MDM currently requires a dedicated workspace hostname.")
+        raise setup.DesktopUnsupported(
+            "Desktop MDM currently requires a dedicated workspace hostname."
+        )
 
 
 def configure(workspace: str, profile: str | None) -> None:

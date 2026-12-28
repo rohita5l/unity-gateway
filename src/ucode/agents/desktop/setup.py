@@ -76,6 +76,14 @@ from ucode.string_utils import (
 from ucode.ui import print_kv, print_note, print_success, print_warning
 from ucode.workspace import workspace_headers, workspace_id_args
 
+
+class DesktopUnsupported(RuntimeError):
+    """A setup Desktop MDM can never support (PAT/custom OAuth, shared host).
+
+    It warns and counts ``outcome="unsupported"`` but never fails an MDM run, since a retry cannot fix it.
+    """
+
+
 _mdm_failure: str | None = None
 
 
@@ -109,7 +117,7 @@ def configure_claude_desktop(state: dict, *, parent_schema: str | None = None) -
             from ucode.agents.desktop import mdm
 
             if state.get("use_pat") or state.get("custom_oauth"):
-                raise RuntimeError(
+                raise DesktopUnsupported(
                     "Desktop MDM provisioning does not support PAT/custom OAuth profiles."
                 )
             mdm.configure(state["workspace"], state.get("profile"))
@@ -126,8 +134,9 @@ def configure_claude_desktop(state: dict, *, parent_schema: str | None = None) -
     except Exception as exc:  # noqa: BLE001 -- Desktop must not block Claude Code setup
         print_warning(f"Could not configure Claude Desktop: {exc}. Claude Code setup is unchanged.")
         if machine_wide_only() and not is_dry_run():
-            _record_desktop_outcome("failed")
-            if mdm_os_requested():
+            unsupported = isinstance(exc, DesktopUnsupported)
+            _record_desktop_outcome("unsupported" if unsupported else "failed")
+            if mdm_os_requested() and not unsupported:
                 _mdm_failure = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
 
 
