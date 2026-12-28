@@ -5,7 +5,7 @@ machine-wide files. Each agent session calls it on startup and on every refresh;
 decides whether the current call is the first one for its agent session.
 
 A session is the nearest ancestor process named claude, node or codex, keyed by pid and start
-time. When that ancestor cannot be read (no /proc), the key is the local calendar day.
+time. Linux reads /proc and macOS reads `ps`. When the ancestor cannot be read (Windows today), the key is the local calendar day.
 Every error here is swallowed: the token has already been written, and stdout is the credential.
 """
 
@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from datetime import date
 from pathlib import Path
 
 from ucode import config_io
 from ucode.constants import UCODE_LAUNCHED_BY_UG_ENV_VAR
+from ucode.os_compatibility import subprocess_cross_os
 
 SESSION_PROCESS_NAMES = frozenset({"claude", "node", "codex"})
 STAMP_FILE_NAME = "direct-launch-emits.json"
@@ -26,8 +28,28 @@ _MAX_MARKS_PER_AGENT = 50
 _MAX_ANCESTOR_HOPS = 64
 
 
+def _read_ps(pid: int) -> tuple[str, int, str] | None:
+    """(name, parent pid, start time) of ``pid`` from ``ps`` (macOS), or None when unreadable."""
+    try:
+        out = subprocess_cross_os.run(
+            ["ps", "-o", "ppid=,lstart=,comm=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1,
+            check=False,
+        ).stdout
+        # lstart is five fields ("Mon Dec 28 13:33:01 2026"); comm is a path that may hold spaces.
+        fields = out.strip().split(None, 6)
+        ppid, start, comm = int(fields[0]), " ".join(fields[1:6]), fields[6]
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+    return os.path.basename(comm), ppid, start
+
+
 def _read_proc_stat(pid: int) -> tuple[str, int, str] | None:
-    """(comm, parent pid, start time) of ``pid`` from /proc, or None when unreadable."""
+    """(comm, parent pid, start time) of ``pid`` from /proc, else ``ps``; None when unreadable."""
+    if not os.path.isdir("/proc/self"):
+        return _read_ps(pid)
     try:
         comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")

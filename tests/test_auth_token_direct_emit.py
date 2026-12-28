@@ -190,3 +190,26 @@ def test_ug_launch_sets_the_marker_on_the_child_env(monkeypatch, command):
         calls["launch"].side_effect = fake_launch
         runner.invoke(app, [command])
     assert seen.get("marker") == "1"
+
+
+def test_ps_reader_parses_macos_output(monkeypatch):
+    out = "  4242 Mon Dec 28 13:33:01 2026     /Applications/Claude Code/bin/claude\n"
+    monkeypatch.setattr(
+        direct_launch.subprocess_cross_os,
+        "run",
+        lambda *a, **k: direct_launch.subprocess.CompletedProcess(a, 0, stdout=out),
+    )
+    assert direct_launch._read_ps(7) == ("claude", 4242, "Mon Dec 28 13:33:01 2026")
+
+
+def test_ps_reader_unreadable_returns_none(monkeypatch):
+    def boom(*a, **k):
+        raise direct_launch.subprocess.TimeoutExpired("ps", 1)
+
+    monkeypatch.setattr(direct_launch.subprocess_cross_os, "run", boom)
+    assert direct_launch._read_ps(7) is None
+
+
+def test_ps_reader_on_this_box_finds_a_real_parent():
+    info = direct_launch._read_ps(os.getpid())
+    assert info is not None and info[1] == os.getppid()
