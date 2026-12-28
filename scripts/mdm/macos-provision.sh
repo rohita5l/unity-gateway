@@ -154,8 +154,15 @@ if ! DATABRICKS_BEARER="$(printf '%s' "$resp" \
 fi
 export DATABRICKS_BEARER
 
+# Exit 7 means only Claude Desktop provisioning failed (ug printed the reason on stderr); Claude
+# Code and Codex are configured, so finish the aliases, then exit 7 so Jamf marks the machine failed.
+DESKTOP_EXIT=7
+configure_rc=0
 /usr/local/bin/ug configure --global --mdm --workspace "$WORKSPACE" \
-  --agents claude,codex ${override[@]+"${override[@]}"} </dev/null
+  --agents claude,codex ${override[@]+"${override[@]}"} </dev/null || configure_rc=$?
+if [ "$configure_rc" -ne 0 ] && [ "$configure_rc" -ne "$DESKTOP_EXIT" ]; then
+  exit "$configure_rc"
+fi
 unset DATABRICKS_BEARER resp
 
 # Aliases for every user's interactive zsh and bash shells. The block is
@@ -171,3 +178,8 @@ alias codex='UG_SKIP_OS_SETTINGS=1 ug codex'
 # END unity-gateway
 ALIASES
 done
+
+if [ "$configure_rc" -eq "$DESKTOP_EXIT" ]; then
+  echo "Claude Desktop provisioning failed (ug configure exit $DESKTOP_EXIT); see the ug message above." >&2
+  exit "$DESKTOP_EXIT"
+fi

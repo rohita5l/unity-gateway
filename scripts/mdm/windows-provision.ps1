@@ -276,7 +276,11 @@ try {
   $env:UG_SKIP_OS_SETTINGS = $null
   $override = Get-OverrideArgs $Principal $Group
   $null | & (Join-Path $BinDir 'ug.exe') configure --global --mdm --workspace $Workspace --agents claude,codex @override
-  if ($LASTEXITCODE -ne 0) { throw "ug configure failed: $LASTEXITCODE" }
+  # Exit 7: only Claude Desktop provisioning failed (ug printed the reason). Claude Code and Codex
+  # are configured, so finish the install, then exit 7 so Intune marks the device failed.
+  $desktopExit = 7
+  $configureExit = $LASTEXITCODE
+  if ($configureExit -ne 0 -and $configureExit -ne $desktopExit) { throw "ug configure failed: $configureExit" }
 } finally {
   $env:DATABRICKS_BEARER = $previousBearer
   $env:UG_SKIP_OS_SETTINGS = $previousSkip
@@ -307,6 +311,11 @@ $block = Get-AgentAliases (Join-Path $BinDir 'ug.exe')
 foreach ($path in $profiles) {
   $text = if (Test-Path -LiteralPath $path) { Get-Content -Raw -LiteralPath $path } else { '' }
   Set-Content -LiteralPath $path -Encoding UTF8 -Value (Update-AgentProfile $text $block)
+}
+
+if ($configureExit -eq $desktopExit) {
+  [Console]::Error.WriteLine("Claude Desktop provisioning failed (ug configure exit $desktopExit); see the ug message above.")
+  exit $desktopExit
 }
 
 # Record a completed deployment and keep the script for Intune uninstall

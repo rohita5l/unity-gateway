@@ -304,3 +304,15 @@ def test_provision_rejects_version_and_ref_together(provision):
     assert result.returncode == 1
     assert "Set either UG_VERSION or UG_REF, not both." in result.stderr
     assert not (root / "uv-args").exists()
+
+
+def test_provision_passes_the_desktop_exit_code_through(provision):
+    from ucode import published_agent_config
+
+    run, root = provision
+    code = published_agent_config.EXIT_DESKTOP
+    # Only Desktop failed: Claude Code and Codex are installed, so the aliases are still written.
+    result = run(UG_EXIT=str(code))
+    assert result.returncode == code, result.stdout + result.stderr
+    assert "Claude Desktop provisioning failed" in result.stderr
+    assert "# BEGIN unity-gateway" in (root / "etc/zshrc").read_text()
