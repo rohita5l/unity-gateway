@@ -412,6 +412,23 @@ def test_targeted_setup_reports_claude_failure_and_still_attempts_cowork(native,
     assert calls == ["on"]
 
 
+def test_enable_all_turns_on_supported_targets_and_names_the_rest(native, monkeypatch):
+    from ucode.smart_routing import controls
+
+    saved, settings = native
+    calls = []
+    monkeypatch.setattr(controls, "configure_cowork", lambda state, action: calls.append(action))
+    result = CliRunner().invoke(cli.app, ["smart-router", "enable", "--all"])
+    assert result.exit_code == 0, result.output
+    assert (
+        "Not yet supported for direct launches: codex, claude-desktop, codex-desktop."
+        in result.output
+    )
+    assert saved[native_claude.ENABLED_KEY]
+    assert native_claude.HOOK_COMMAND in settings.read_text()
+    assert calls == ["on"]
+
+
 def test_disabling_other_workspace_preserves_active_hooks(native, monkeypatch):
     saved, settings = native
     native_claude.set_enabled(True)
