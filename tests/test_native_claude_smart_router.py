@@ -402,12 +402,10 @@ def test_refresh_replaces_owned_agents_and_removes_stale_models(native, monkeypa
 
 
 def test_targeted_setup_reports_claude_failure_and_still_attempts_cowork(native, monkeypatch):
-    from ucode.agents.desktop import cowork_routing
+    from ucode.smart_routing import controls
 
     calls = []
-    monkeypatch.setattr(
-        cowork_routing, "configure_preference", lambda state, action: calls.append(action)
-    )
+    monkeypatch.setattr(controls, "configure_cowork", lambda state, action: calls.append(action))
     native[1].write_text(json.dumps({"disableAllHooks": True}))
     result = CliRunner().invoke(cli.app, ["smart-router", "enable", "--agents", "claude,cowork"])
     assert result.exit_code == 1 and "hooks" in result.output
