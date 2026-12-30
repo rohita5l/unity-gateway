@@ -2909,9 +2909,7 @@ def enable_command(
     """Enable Smart Router for future native sessions."""
     from ucode.smart_routing.controls import change
 
-    change(
-        enabled=True, agents=agents, all_agents=all_agents, machine=machine, targets=targets
-    )
+    change(enabled=True, agents=agents, all_agents=all_agents, machine=machine, targets=targets)
 
 
 @smart_router_app.command("disable")
@@ -2930,9 +2928,7 @@ def disable_command(
     """Disable Smart Router for native sessions."""
     from ucode.smart_routing.controls import change
 
-    change(
-        enabled=False, agents=agents, all_agents=all_agents, machine=machine, targets=targets
-    )
+    change(enabled=False, agents=agents, all_agents=all_agents, machine=machine, targets=targets)
 
 
 @smart_router_app.command("status")

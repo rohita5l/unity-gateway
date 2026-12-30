@@ -564,10 +564,7 @@ def test_enable_all_turns_on_supported_targets_and_names_the_rest(native, monkey
     monkeypatch.setattr(controls, "configure_cowork", lambda state, action: calls.append(action))
     result = CliRunner().invoke(cli.app, ["smart-router", "enable", "--all"])
     assert result.exit_code == 0, result.output
-    assert (
-        "Not yet supported for direct launches: codex, codex-desktop."
-        in result.output
-    )
+    assert "Not yet supported for direct launches: codex, codex-desktop." in result.output
     assert saved[native_claude.ENABLED_KEY]
     assert native_claude.HOOK_COMMAND in settings.read_text()
     assert calls == ["on"]
