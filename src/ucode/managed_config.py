@@ -1777,5 +1777,17 @@ def managed_smart_routing_enabled(managed: dict | None, tool: str) -> bool:
     return agent_config.get("smart_routing_enabled") is True
 
 
+def managed_smart_routing_disabled(managed: dict | None, tool: str) -> bool:
+    """Whether the workspace explicitly turned smart routing off for this specific agent."""
+    agent_config = ((managed or {}).get("enabled_agents") or {}).get(tool) or {}
+    return agent_config.get("smart_routing_enabled") is False
+
+
 def smart_router_policy_default(state: dict, agent: str) -> bool:
-    return managed_smart_routing_enabled(load_managed_state(state_workspace_key(state)), agent)
+    """Whether a new bare chat starts routed after a Smart Router install.
+
+    On unless the workspace sets this agent's smart_routing_enabled to false; unset means on.
+    """
+    return not managed_smart_routing_disabled(
+        load_managed_state(state_workspace_key(state)), agent
+    )

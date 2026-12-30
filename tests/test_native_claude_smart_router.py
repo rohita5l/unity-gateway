@@ -614,8 +614,12 @@ def test_installed_claude_can_start_off_and_enable_one_session(native, monkeypat
 
 
 @pytest.mark.parametrize("scope", [[], ["--user"]])
-@pytest.mark.parametrize("policy", [None, "claude", "codex"])
+@pytest.mark.parametrize(
+    "policy",
+    [None, ("claude", True), ("claude", False), ("claude", None), ("codex", True), ("codex", False)],
+)
 def test_install_claude_honors_workspace_default_and_can_toggle(native, monkeypatch, scope, policy):
+    """A new bare chat starts routed unless the workspace set claude's smart routing to false."""
     from ucode import managed_config
 
     _, settings = native
@@ -626,8 +630,8 @@ def test_install_claude_honors_workspace_default_and_can_toggle(native, monkeypa
         managed_config,
         "load_managed_state",
         lambda key: (
-            {"enabled_agents": {policy: {"smart_routing_enabled": key == WORKSPACE}}}
-            if policy
+            {"enabled_agents": {policy[0]: {"smart_routing_enabled": policy[1]}}}
+            if policy and key == WORKSPACE
             else None
         ),
     )
@@ -636,11 +640,40 @@ def test_install_claude_honors_workspace_default_and_can_toggle(native, monkeypa
     assert result.exit_code == 0, result.output
     assert native_claude.HOOK_COMMAND in settings.read_text()
     assert (settings.parent / "skills/smart-router/SKILL.md").is_file()
-    expected = "on" if policy == "claude" else "off"
+    expected = "off" if policy == ("claude", False) else "on"
     assert native_claude.session_control("status", "test") == expected
     assert native_claude.session_control("on", "test") == "on"
     assert native_claude.session_control("off", "test") == "off"
     assert native_claude.session_control("status", "fresh") == expected
+
+
+def test_install_without_workspace_policy_routes_first_message_of_every_new_chat(
+    native, monkeypatch
+):
+    """UGCLI-24: after install, a bare chat routes with no /smart-router on; off is per chat."""
+    from ucode import managed_config
+
+    _, settings = native
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"{WORKSPACE}/ai-gateway/anthropic")
+    monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
+    monkeypatch.delenv("UCODE_SESSION_ENV_FILE", raising=False)
+    monkeypatch.setattr(managed_config, "load_managed_state", lambda key: None)
+    calls = []
+    monkeypatch.setattr(
+        "ucode.smart_routing.prompt_route.router_hook_token",
+        lambda *_args, **_kw: calls.append("auth"),
+    )
+    result = CliRunner().invoke(cli.app, ["configure", "smart-router", "install", "claude"])
+    assert result.exit_code == 0, result.output
+    assert "New sessions start routed" in result.output
+    env = {"ANTHROPIC_BASE_URL": f"{WORKSPACE}/ai-gateway/anthropic"}
+    native_claude.route(_spawn(settings.parent, "chat-a"), env)
+    assert calls == ["auth"]
+    assert native_claude.session_control("off", "chat-a") == "off"
+    assert native_claude.route(_spawn(settings.parent, "chat-a"), env) is None
+    assert calls == ["auth"]
+    native_claude.route(_spawn(settings.parent, "chat-b"), env)
+    assert calls == ["auth", "auth"]
 
 
 def test_refresh_replaces_owned_agents_and_removes_stale_models(native, monkeypatch):
