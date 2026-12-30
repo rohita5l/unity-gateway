@@ -624,7 +624,18 @@ def test_relay_session_off_skips_authentication_and_reinstall_resets_session(
 @pytest.mark.parametrize(
     "scope,policy",
     [(["--global"], None)]
-    + [(scope, policy) for scope in ([], ["--user"]) for policy in (None, "claude", "codex")],
+    + [
+        (scope, policy)
+        for scope in ([], ["--user"])
+        for policy in (
+            None,
+            ("codex", True),
+            ("codex", False),
+            ("codex", None),
+            ("claude", True),
+            ("claude", False),
+        )
+    ],
 )
 def test_codex_install_honors_agent_policy_and_removal(direct, scope, policy, monkeypatch):
     from ucode import managed_config, state
@@ -634,12 +645,8 @@ def test_codex_install_honors_agent_policy_and_removal(direct, scope, policy, mo
         managed_config,
         "load_managed_state",
         lambda key: (
-            {
-                "enabled_agents": {
-                    policy: {"smart_routing_enabled": key == workspace.workspace_key(HOST, WS)}
-                }
-            }
-            if policy
+            {"enabled_agents": {policy[0]: {"smart_routing_enabled": policy[1]}}}
+            if policy and key == workspace.workspace_key(HOST, WS)
             else None
         ),
     )
@@ -652,7 +659,7 @@ def test_codex_install_honors_agent_policy_and_removal(direct, scope, policy, mo
         assert native_codex.HOOK not in (direct / "hooks.json").read_text()
         return
     assert result.exit_code == 0, result.output
-    expected = "on" if policy == "codex" else "off"
+    expected = "off" if policy == ("codex", False) else "on"
     assert (
         f"is {expected}"
         in _control("$smart-router status")["hookSpecificOutput"]["additionalContext"]
@@ -680,14 +687,15 @@ def test_install_all_refresh_keeps_codex_chat_and_deduplicates_hooks(direct, mon
     command = ["configure", "smart-router", "install", "--all"]
     result = runner.invoke(cli.app, command)
     assert result.exit_code == 0, result.output
-    assert "is off" in _control("$smart-router status")["hookSpecificOutput"]["additionalContext"]
-    assert _control("$smart-router on")
+    assert "is on" in _control("$smart-router status")["hookSpecificOutput"]["additionalContext"]
+    assert _control("$smart-router off")
     payload = _transcript(direct)
     hooks = (direct / "hooks.json").read_bytes()
     repeat = runner.invoke(cli.app, command)
     assert repeat.exit_code == 0, repeat.output
     assert hooks == (direct / "hooks.json").read_bytes()
-    assert "is on" in _control("$smart-router status")["hookSpecificOutput"]["additionalContext"]
+    assert "is off" in _control("$smart-router status")["hookSpecificOutput"]["additionalContext"]
+    assert _control("$smart-router on")
     monkeypatch.setattr(native_codex, "launch_token", lambda *a, **kw: "synthetic")
     monkeypatch.setattr(
         native_codex.codex_routing,
