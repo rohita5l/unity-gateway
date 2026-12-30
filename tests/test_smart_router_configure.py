@@ -42,9 +42,7 @@ def test_configure_offers_routing_only_in_interactive_setup(
 @pytest.mark.parametrize("scope", [[], ["--user"], ["--global"], ["--global", "--user"]])
 def test_configure_router_mixed_picker_obeys_scope(monkeypatch, scope):
     observed = []
-    monkeypatch.setattr(
-        controls, "interactive", lambda *, machine=False: observed.append(machine)
-    )
+    monkeypatch.setattr(controls, "interactive", lambda *, machine=False: observed.append(machine))
     result = CliRunner().invoke(cli.app, ["configure", "smart-router", *scope])
     if len(scope) == 2:
         assert result.exit_code != 0
@@ -76,9 +74,7 @@ def test_configure_router_action_and_targets_forwarded(monkeypatch):
 
 def test_configure_router_honors_parent_scope_and_refuses_read_only(monkeypatch):
     observed = []
-    monkeypatch.setattr(
-        controls, "interactive", lambda *, machine=False: observed.append(machine)
-    )
+    monkeypatch.setattr(controls, "interactive", lambda *, machine=False: observed.append(machine))
     runner = CliRunner()
     result = runner.invoke(cli.app, ["configure", "--global", "smart-router"])
     assert result.exit_code == 0, result.output

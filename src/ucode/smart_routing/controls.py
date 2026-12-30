@@ -183,9 +183,7 @@ def change(
     _apply(names, enabled)
 
 
-def interactive(
-    *, machine: bool = False, configured_tools: set[str] | None = None
-) -> None:
+def interactive(*, machine: bool = False, configured_tools: set[str] | None = None) -> None:
     supported = frozenset({"claude"}) if machine else SUPPORTED
     if configured_tools is not None:
         # Cowork shares Claude's workspace and is provisioned alongside Claude.
@@ -216,9 +214,7 @@ def interactive(
     chosen = set(selected) & supported
     for enabled, targets in ((False, sorted(current - chosen)), (True, sorted(chosen - current))):
         if targets:
-            change(
-                enabled=enabled, agents=",".join(targets), all_agents=False, machine=machine
-            )
+            change(enabled=enabled, agents=",".join(targets), all_agents=False, machine=machine)
 
 
 def status(*, machine: bool = False) -> None:
