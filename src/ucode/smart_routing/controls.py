@@ -57,7 +57,8 @@ def _enabled() -> set[str]:
 
 
 def has_terminal() -> bool:
-    return sys.stdin is not None and sys.stdin.isatty()
+    # A picker needs a keyboard and a screen; `ug smart-router | cat` prints help instead.
+    return all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout))
 
 
 def _select(
@@ -82,9 +83,48 @@ def _select(
     )
 
 
-def _apply(ctx: typer.Context, names: list[str], enabled: bool, *, uninstall: bool = False) -> None:
+_REFRESH_PENDING = "cowork_router_cleanup_pending"
+
+
+def configure_cowork(state: dict, action: str) -> None:
+    """Synchronize Cowork routing settings and the user's generated plugin."""
+    from ucode.agents.desktop import cowork, cowork_routing
+    from ucode.mcp import managed_mcp_servers
+    from ucode.state import save_state
+    from ucode.ui import print_err, print_success
+
+    if action == "uninstall" and not cowork.router_installed() and not state.get(_REFRESH_PENDING):
+        if state.get(cowork_routing.ENABLED_STATE_KEY) is True:
+            state[cowork_routing.ENABLED_STATE_KEY] = False
+            save_state(state)
+        return
+    if not state.get("workspace") or not state.get("profile"):
+        print_err("Run ug configure --agents claude with an explicit profile first.")
+        raise typer.Exit(1)
+    state[cowork_routing.ENABLED_STATE_KEY] = action == "on"
+    if action in {"off", "uninstall"}:
+        if action == "uninstall":
+            state[_REFRESH_PENDING] = True
+        with cowork_routing.session_controls_lock():
+            save_state(state)  # Existing sessions stop routing before the plugin refreshes.
+            cowork_routing.clear_session_cache(state["workspace"], state.get("workspace_id"))
+    try:
+        servers = [
+            *(state.get("mcp_servers") or []),
+            *managed_mcp_servers(state, {"claude"}),
+        ]
+        if not cowork.configure_cowork(state, servers, require_routing=action == "on"):
+            raise RuntimeError("Open Claude Desktop Cowork once, then retry this command.")
+        if state.pop(_REFRESH_PENDING, None) or action == "on":
+            save_state(state)
+    except RuntimeError as exc:
+        print_err(str(exc))
+        raise typer.Exit(1) from None
+    print_success(f"Cowork Smart Routing is {action}. Quit and reopen Claude Desktop.")
+
+
+def _apply(names: list[str], enabled: bool, *, uninstall: bool = False) -> None:
     # Reuse the Cowork command's workspace-scoped state and plugin lifecycle.
-    from ucode.agents.desktop.cowork_routing import configure_preference
     from ucode.state import load_state
 
     failed = False
@@ -134,9 +174,7 @@ def _apply(ctx: typer.Context, names: list[str], enabled: bool, *, uninstall: bo
                 )
     if "cowork" in names:
         try:
-            configure_preference(
-                load_state(), "uninstall" if uninstall else "on" if enabled else "off"
-            )
+            configure_cowork(load_state(), "uninstall" if uninstall else "on" if enabled else "off")
         except typer.Exit as exc:
             if exc.exit_code:
                 failed = True
@@ -145,7 +183,6 @@ def _apply(ctx: typer.Context, names: list[str], enabled: bool, *, uninstall: bo
 
 
 def change(
-    ctx: typer.Context,
     *,
     enabled: bool,
     agents: str | None,
@@ -175,7 +212,7 @@ def change(
         unavailable = [
             name for name in TARGETS if name not in supported and name != "codex-desktop"
         ]
-        if unavailable and not uninstall:
+        if enabled and unavailable:
             typer.echo(f"Not yet supported for direct launches: {', '.join(unavailable)}.")
     elif agents is not None:
         # Local Code sessions share the CLI's settings, hooks, skills and agents.
@@ -219,12 +256,10 @@ def change(
                 f"Managed Smart Router for the CLI and local Desktop Code is {'enabled' if enabled else 'disabled'}. Restart Claude Code (requires 2.1.325+)."
             )
         return
-    _apply(ctx, names, enabled, uninstall=uninstall)
+    _apply(names, enabled, uninstall=uninstall)
 
 
-def interactive(
-    ctx: typer.Context, *, machine: bool = False, configured_tools: set[str] | None = None
-) -> None:
+def interactive(*, machine: bool = False, configured_tools: set[str] | None = None) -> None:
     supported = frozenset({"claude"}) if machine else supported_targets()
     if configured_tools is not None:
         # Cowork shares Claude's workspace and is provisioned alongside Claude.
@@ -255,9 +290,7 @@ def interactive(
     chosen = set(selected) & supported
     for enabled, targets in ((False, sorted(current - chosen)), (True, sorted(chosen - current))):
         if targets:
-            change(
-                ctx, enabled=enabled, agents=",".join(targets), all_agents=False, machine=machine
-            )
+            change(enabled=enabled, agents=",".join(targets), all_agents=False, machine=machine)
 
 
 def status(*, machine: bool = False) -> None:
