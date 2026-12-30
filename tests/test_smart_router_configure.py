@@ -42,9 +42,7 @@ def test_configure_offers_routing_only_in_interactive_setup(
 @pytest.mark.parametrize("scope", [[], ["--user"], ["--global"], ["--global", "--user"]])
 def test_configure_router_mixed_picker_obeys_scope(monkeypatch, scope):
     observed = []
-    monkeypatch.setattr(
-        controls, "interactive", lambda ctx, *, machine=False: observed.append(machine)
-    )
+    monkeypatch.setattr(controls, "interactive", lambda *, machine=False: observed.append(machine))
     result = CliRunner().invoke(cli.app, ["configure", "smart-router", *scope])
     if len(scope) == 2:
         assert result.exit_code != 0
@@ -56,7 +54,7 @@ def test_configure_router_mixed_picker_obeys_scope(monkeypatch, scope):
 
 def test_configure_router_action_and_targets_forwarded(monkeypatch):
     observed = []
-    monkeypatch.setattr(controls, "change", lambda ctx, **kwargs: observed.append(kwargs))
+    monkeypatch.setattr(controls, "change", lambda **kwargs: observed.append(kwargs))
     runner = CliRunner()
     result = runner.invoke(cli.app, ["configure", "smart-router", "enable", "claude,cowork"])
     assert result.exit_code == 0, result.output
@@ -76,9 +74,7 @@ def test_configure_router_action_and_targets_forwarded(monkeypatch):
 
 def test_configure_router_honors_parent_scope_and_refuses_read_only(monkeypatch):
     observed = []
-    monkeypatch.setattr(
-        controls, "interactive", lambda ctx, *, machine=False: observed.append(machine)
-    )
+    monkeypatch.setattr(controls, "interactive", lambda *, machine=False: observed.append(machine))
     runner = CliRunner()
     result = runner.invoke(cli.app, ["configure", "--global", "smart-router"])
     assert result.exit_code == 0, result.output
@@ -113,11 +109,10 @@ def test_configure_checkbox_changes_only_configured_targets(monkeypatch, selecti
         return selection
 
     monkeypatch.setattr(ui, "prompt_for_multi_selection", select)
-    monkeypatch.setattr(controls, "change", lambda ctx, **kwargs: applied.append(kwargs))
-    ctx = object()
-    controls.offer_installation(ctx, {"codex"})
+    monkeypatch.setattr(controls, "change", lambda **kwargs: applied.append(kwargs))
+    controls.offer_installation({"codex"})
     assert not prompts
-    controls.offer_installation(ctx, {"claude"})
+    controls.offer_installation({"claude"})
     assert prompts == [([("install", "Install Smart Router")], ["install"])]
     if action is None:
         assert not applied
@@ -130,7 +125,7 @@ def test_configure_picker_cancel_preserves_preferences(monkeypatch):
     monkeypatch.setattr(controls, "_installed", lambda: {"cowork"})
     monkeypatch.setattr(controls, "_select", lambda *_a, **_k: None)
     monkeypatch.setattr(controls, "change", lambda *_a, **_k: pytest.fail("cancel must not write"))
-    controls.interactive(object())
+    controls.interactive()
 
 
 @pytest.mark.parametrize("managed", [False, True])
@@ -193,9 +188,9 @@ def test_machine_setup_leaves_unchecked_install_alone(monkeypatch, selection):
     monkeypatch.setattr(managed_native_claude, "active_policy", lambda: {"managed": True})
     monkeypatch.setattr(ui, "prompt_for_multi_selection", lambda *a, **kw: selection)
     monkeypatch.setattr(
-        controls, "change", lambda ctx, **kw: observed.append((kw["action"], kw["machine"]))
+        controls, "change", lambda **kw: observed.append((kw["action"], kw["machine"]))
     )
-    controls.offer_installation(None, {"claude"}, machine=True)
+    controls.offer_installation({"claude"}, machine=True)
     assert observed == ([("install", True)] if selection else [])
 
 
@@ -207,7 +202,7 @@ def test_invalid_machine_installation_keeps_configure_successful(monkeypatch, ca
 
     monkeypatch.setattr(managed_native_claude, "install_available", lambda: True)
     monkeypatch.setattr(managed_native_claude, "active_policy", broken)
-    controls.offer_installation(None, {"claude"}, machine=True)
+    controls.offer_installation({"claude"}, machine=True)
     assert "invalid model policy" in capsys.readouterr().err
 
 

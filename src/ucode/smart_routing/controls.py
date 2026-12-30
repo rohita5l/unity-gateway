@@ -45,7 +45,8 @@ def _installed() -> set[str]:
 
 
 def has_terminal() -> bool:
-    return sys.stdin is not None and sys.stdin.isatty()
+    # A picker needs a keyboard and a screen; `ug smart-router | cat` prints help instead.
+    return all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout))
 
 
 def _select(
@@ -66,6 +67,63 @@ def _select(
         ],
         preselected=selected,
     )
+
+
+_REFRESH_PENDING = "cowork_router_cleanup_pending"
+
+
+def configure_cowork(state: dict, action: str) -> None:
+    """Synchronize Cowork routing settings and the user's generated plugin."""
+    from ucode.agents.desktop import cowork, cowork_routing
+    from ucode.mcp import managed_mcp_servers
+    from ucode.state import save_state
+    from ucode.ui import print_err, print_success
+
+    if (
+        action == "uninstall"
+        and not cowork.router_installed()
+        and not state.get(_REFRESH_PENDING)
+        and not (
+            state.get(cowork_routing.INSTALLED_KEY) or state.get(cowork_routing.ENABLED_STATE_KEY)
+        )
+    ):
+        return
+    if not state.get("workspace") or not state.get("profile"):
+        print_err("Run ug configure --agents claude with an explicit profile first.")
+        raise typer.Exit(1)
+    if action == "install":
+        # Keep a user's explicit default on refresh.
+        state[cowork_routing.INSTALLED_KEY] = True
+    elif action == "uninstall":
+        state[cowork_routing.INSTALLED_KEY] = False
+        state.pop(cowork_routing.ENABLED_STATE_KEY, None)
+        if cowork.router_installed():
+            state[_REFRESH_PENDING] = True
+    else:
+        state.pop(cowork_routing.INSTALLED_KEY, None)
+        state[cowork_routing.ENABLED_STATE_KEY] = action == "on"
+    if action in {"off", "uninstall"}:
+        with cowork_routing.session_controls_lock():
+            save_state(state)  # Existing sessions stop routing before the plugin refreshes.
+            cowork_routing.clear_session_cache(state["workspace"], state.get("workspace_id"))
+    if action == "uninstall" and not state.get(_REFRESH_PENDING):
+        return
+    try:
+        servers = [
+            *(state.get("mcp_servers") or []),
+            *managed_mcp_servers(state, {"claude"}),
+        ]
+        if not cowork.configure_cowork(state, servers, require_routing=action in {"on", "install"}):
+            raise RuntimeError("Open Claude Desktop Cowork once, then retry this command.")
+        if state.pop(_REFRESH_PENDING, None) or action in {"on", "install"}:
+            save_state(state)
+    except RuntimeError as exc:
+        print_err(str(exc))
+        raise typer.Exit(1) from None
+    if action == "install":
+        print_success("Smart Router installed for Cowork. Quit and reopen Claude Desktop.")
+    else:
+        print_success(f"Cowork Smart Routing is {action}. Quit and reopen Claude Desktop.")
 
 
 def _install_targets() -> frozenset[str]:
@@ -91,7 +149,6 @@ def _install_targets() -> frozenset[str]:
 
 def _apply(names: list[str], action: str) -> None:
     # Reuse the Cowork command's workspace-scoped state and plugin lifecycle.
-    from ucode.agents.desktop.cowork_routing import configure_preference
     from ucode.managed_config import smart_router_policy_default
     from ucode.state import load_state
 
@@ -166,7 +223,7 @@ def _apply(names: list[str], action: str) -> None:
                 )
     if "cowork" in names:
         try:
-            configure_preference(
+            configure_cowork(
                 load_state(),
                 action if action in {"install", "uninstall"} else "on" if enabled else "off",
             )
@@ -178,7 +235,6 @@ def _apply(names: list[str], action: str) -> None:
 
 
 def change(
-    ctx: typer.Context | None,
     *,
     action: str,
     agents: str | None,
@@ -257,9 +313,7 @@ def change(
     _apply(names, action)
 
 
-def offer_installation(
-    ctx: typer.Context | None, configured_tools: set[str], *, machine: bool = False
-) -> None:
+def offer_installation(configured_tools: set[str], *, machine: bool = False) -> None:
     from ucode.ui import prompt_for_multi_selection
 
     if not configured_tools.intersection({"claude", "codex"}):
@@ -295,7 +349,6 @@ def offer_installation(
         return
     try:
         change(
-            ctx,
             action="install",
             agents=",".join(sorted(supported)),
             all_agents=False,
@@ -310,7 +363,7 @@ def offer_installation(
             )
 
 
-def interactive(ctx: typer.Context, *, machine: bool = False) -> None:
+def interactive(*, machine: bool = False) -> None:
     supported = frozenset({"claude"}) if machine else _install_targets() | _installed()
     if not supported:
         return
@@ -335,7 +388,6 @@ def interactive(ctx: typer.Context, *, machine: bool = False) -> None:
     for enabled, targets in ((False, sorted(current - chosen)), (True, sorted(chosen - current))):
         if targets:
             change(
-                ctx,
                 action="install" if enabled else "uninstall",
                 agents=",".join(targets),
                 all_agents=False,
