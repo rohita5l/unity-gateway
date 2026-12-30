@@ -42,9 +42,7 @@ def test_configure_offers_routing_only_in_interactive_setup(
 @pytest.mark.parametrize("scope", [[], ["--user"], ["--global"], ["--global", "--user"]])
 def test_configure_router_mixed_picker_obeys_scope(monkeypatch, scope):
     observed = []
-    monkeypatch.setattr(
-        controls, "interactive", lambda ctx, *, machine=False: observed.append(machine)
-    )
+    monkeypatch.setattr(controls, "interactive", lambda *, machine=False: observed.append(machine))
     result = CliRunner().invoke(cli.app, ["configure", "smart-router", *scope])
     if len(scope) == 2:
         assert result.exit_code != 0
@@ -56,7 +54,7 @@ def test_configure_router_mixed_picker_obeys_scope(monkeypatch, scope):
 
 def test_configure_router_action_and_targets_forwarded(monkeypatch):
     observed = []
-    monkeypatch.setattr(controls, "change", lambda ctx, **kwargs: observed.append(kwargs))
+    monkeypatch.setattr(controls, "change", lambda **kwargs: observed.append(kwargs))
     runner = CliRunner()
     result = runner.invoke(cli.app, ["configure", "smart-router", "enable", "claude,cowork"])
     assert result.exit_code == 0, result.output
@@ -76,9 +74,7 @@ def test_configure_router_action_and_targets_forwarded(monkeypatch):
 
 def test_configure_router_honors_parent_scope_and_refuses_read_only(monkeypatch):
     observed = []
-    monkeypatch.setattr(
-        controls, "interactive", lambda ctx, *, machine=False: observed.append(machine)
-    )
+    monkeypatch.setattr(controls, "interactive", lambda *, machine=False: observed.append(machine))
     runner = CliRunner()
     result = runner.invoke(cli.app, ["configure", "--global", "smart-router"])
     assert result.exit_code == 0, result.output
@@ -107,11 +103,10 @@ def test_configure_picker_changes_only_configured_targets(monkeypatch):
         return []
 
     monkeypatch.setattr(controls, "_select", select)
-    monkeypatch.setattr(controls, "change", lambda ctx, **kwargs: applied.append(kwargs))
-    ctx = object()
-    controls.interactive(ctx, configured_tools={"codex"})
+    monkeypatch.setattr(controls, "change", lambda **kwargs: applied.append(kwargs))
+    controls.interactive(configured_tools={"codex"})
     assert selections == []  # No supported integration was configured in this run.
-    controls.interactive(ctx, configured_tools={"claude"})
+    controls.interactive(configured_tools={"claude"})
     assert selections == [({"claude", "cowork"}, frozenset({"claude", "cowork"}))]
     assert applied[0]["enabled"] is False
     assert set(applied[0]["agents"].split(",")) == {"claude", "cowork"}
@@ -121,7 +116,7 @@ def test_configure_picker_cancel_preserves_preferences(monkeypatch):
     monkeypatch.setattr(controls, "_enabled", lambda: {"cowork"})
     monkeypatch.setattr(controls, "_select", lambda *_a, **_k: None)
     monkeypatch.setattr(controls, "change", lambda *_a, **_k: pytest.fail("cancel must not write"))
-    controls.interactive(object())
+    controls.interactive()
 
 
 @pytest.mark.parametrize("managed", [False, True])

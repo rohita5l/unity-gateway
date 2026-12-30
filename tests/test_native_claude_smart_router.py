@@ -554,12 +554,10 @@ def test_refresh_replaces_owned_agents_and_removes_stale_models(native, monkeypa
 
 
 def test_targeted_setup_reports_claude_failure_and_still_attempts_cowork(native, monkeypatch):
-    from ucode.agents.desktop import cowork_routing
+    from ucode.smart_routing import controls
 
     calls = []
-    monkeypatch.setattr(
-        cowork_routing, "configure_preference", lambda state, action: calls.append(action)
-    )
+    monkeypatch.setattr(controls, "configure_cowork", lambda state, action: calls.append(action))
     native[1].write_text(json.dumps({"disableAllHooks": True}))
     result = CliRunner().invoke(cli.app, ["smart-router", "enable", "--agents", "claude,cowork"])
     assert result.exit_code == 1 and "hooks" in result.output
@@ -569,6 +567,20 @@ def test_targeted_setup_reports_claude_failure_and_still_attempts_cowork(native,
 def test_legacy_hook_without_host_never_blocks_claude():
     result = CliRunner().invoke(cli.app, ["claude-native-router-hook"], input="{}")
     assert result.exit_code == 0, result.output
+
+
+def test_enable_all_turns_on_supported_targets_and_names_the_rest(native, monkeypatch):
+    from ucode.smart_routing import controls
+
+    saved, settings = native
+    calls = []
+    monkeypatch.setattr(controls, "configure_cowork", lambda state, action: calls.append(action))
+    result = CliRunner().invoke(cli.app, ["smart-router", "enable", "--all"])
+    assert result.exit_code == 0, result.output
+    assert "Not yet supported for direct launches: codex." in result.output
+    assert saved[native_claude.ENABLED_KEY]
+    assert native_claude.HOOK_COMMAND in settings.read_text()
+    assert calls == ["on"]
 
 
 def test_disabling_other_workspace_preserves_active_hooks(native, monkeypatch):
