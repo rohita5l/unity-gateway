@@ -1331,12 +1331,19 @@ class TestGlobalCli:
         monkeypatch.setenv("UG_WORKSPACE", WS)
         monkeypatch.setattr(cli_mod, "_stdin_is_interactive", lambda: True)
         monkeypatch.setattr(
-            machine, "get_managed_config", lambda *a: (_raw_config(claude_config={}), None)
+            machine,
+            "get_managed_config",
+            lambda *a: (
+                _raw_config(
+                    claude_config={"default_models": {"default_model": "system.ai.claude-opus-5-5"}}
+                ),
+                None,
+            ),
         )
         monkeypatch.setattr(
             controls,
             "offer_installation",
-            lambda ctx, tools, machine: offered.append((tools, machine)),
+            lambda tools, machine: offered.append((tools, machine)),
         )
         result = CliRunner().invoke(cli_mod.app, ["configure", "--global"])
         assert result.exit_code == 0, result.output
