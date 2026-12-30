@@ -616,7 +616,14 @@ def test_installed_claude_can_start_off_and_enable_one_session(native, monkeypat
 @pytest.mark.parametrize("scope", [[], ["--user"]])
 @pytest.mark.parametrize(
     "policy",
-    [None, ("claude", True), ("claude", False), ("claude", None), ("codex", True), ("codex", False)],
+    [
+        None,
+        ("claude", True),
+        ("claude", False),
+        ("claude", None),
+        ("codex", True),
+        ("codex", False),
+    ],
 )
 def test_install_claude_honors_workspace_default_and_can_toggle(native, monkeypatch, scope, policy):
     """A new bare chat starts routed unless the workspace set claude's smart routing to false."""

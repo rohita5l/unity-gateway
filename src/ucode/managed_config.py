@@ -1788,6 +1788,4 @@ def smart_router_policy_default(state: dict, agent: str) -> bool:
 
     On unless the workspace sets this agent's smart_routing_enabled to false; unset means on.
     """
-    return not managed_smart_routing_disabled(
-        load_managed_state(state_workspace_key(state)), agent
-    )
+    return not managed_smart_routing_disabled(load_managed_state(state_workspace_key(state)), agent)
