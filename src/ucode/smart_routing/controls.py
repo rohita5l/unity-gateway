@@ -176,7 +176,7 @@ def _apply(names: list[str], action: str) -> None:
         else:
             if action == "install":
                 typer.echo(
-                    "Smart Router installed for Claude Code and local Desktop Code. Use /smart-router on or off in a new session."
+                    "Smart Router installed for Claude Code and local Desktop Code. New sessions start routed; use /smart-router off to turn it off for one session."
                 )
             elif uninstall:
                 typer.echo(
@@ -213,7 +213,7 @@ def _apply(names: list[str], action: str) -> None:
                 )
             if action == "install":
                 typer.echo(
-                    "Smart Router installed for Codex CLI and Desktop. Use $smart-router on or off in a new chat. Review the hooks in /hooks if prompted."
+                    "Smart Router installed for Codex CLI and Desktop. New chats start routed; use $smart-router off to turn it off for one chat. Review the hooks in /hooks if prompted."
                 )
             elif uninstall:
                 typer.echo("Codex CLI and Desktop user integration removed.")
