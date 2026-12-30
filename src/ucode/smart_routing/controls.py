@@ -43,7 +43,8 @@ def _enabled() -> set[str]:
 
 
 def has_terminal() -> bool:
-    return sys.stdin is not None and sys.stdin.isatty()
+    # A picker needs a keyboard and a screen; `ug smart-router | cat` prints help instead.
+    return all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout))
 
 
 def _select(
@@ -64,9 +65,38 @@ def _select(
     )
 
 
-def _apply(ctx: typer.Context, names: list[str], enabled: bool) -> None:
+def configure_cowork(state: dict, action: str) -> None:
+    """Synchronize Cowork routing settings and the user's generated plugin."""
+    from ucode.agents.desktop import cowork, cowork_routing
+    from ucode.mcp import managed_mcp_servers
+    from ucode.state import save_state
+    from ucode.ui import print_err, print_success
+
+    if not state.get("workspace") or not state.get("profile"):
+        print_err("Run ug configure --agents claude with an explicit profile first.")
+        raise typer.Exit(1)
+    state[cowork_routing.ENABLED_STATE_KEY] = action == "on"
+    if action == "off":
+        with cowork_routing.session_controls_lock():
+            save_state(state)  # Existing sessions stop routing before the plugin refreshes.
+            cowork_routing.clear_session_cache(state["workspace"], state.get("workspace_id"))
+    try:
+        servers = [
+            *(state.get("mcp_servers") or []),
+            *managed_mcp_servers(state, {"claude"}),
+        ]
+        if not cowork.configure_cowork(state, servers, require_routing=action == "on"):
+            raise RuntimeError("Open Claude Desktop Cowork once, then retry this command.")
+        if action == "on":
+            save_state(state)
+    except RuntimeError as exc:
+        print_err(str(exc))
+        raise typer.Exit(1) from None
+    print_success(f"Cowork Smart Routing is {action}. Quit and reopen Claude Desktop.")
+
+
+def _apply(names: list[str], enabled: bool) -> None:
     # Reuse the Cowork command's workspace-scoped state and plugin lifecycle.
-    from ucode.agents.desktop.cowork_routing import configure_preference
     from ucode.state import load_state
 
     failed = False
@@ -84,7 +114,7 @@ def _apply(ctx: typer.Context, names: list[str], enabled: bool) -> None:
             )
     if "cowork" in names:
         try:
-            configure_preference(load_state(), "on" if enabled else "off")
+            configure_cowork(load_state(), "on" if enabled else "off")
         except typer.Exit as exc:
             if exc.exit_code:
                 failed = True
@@ -93,7 +123,6 @@ def _apply(ctx: typer.Context, names: list[str], enabled: bool) -> None:
 
 
 def change(
-    ctx: typer.Context,
     *,
     enabled: bool,
     agents: str | None,
@@ -114,7 +143,8 @@ def change(
             current = _enabled()
             names = [name for name in names if name in current]
         unavailable = [name for name in TARGETS if name not in supported]
-        typer.echo(f"Not yet supported for direct launches: {', '.join(unavailable)}.")
+        if enabled and unavailable:
+            typer.echo(f"Not yet supported for direct launches: {', '.join(unavailable)}.")
     elif agents is not None:
         # Local Code sessions share the CLI's settings, hooks, skills and agents.
         requested = [name.strip().lower() for name in agents.split(",")]
@@ -150,17 +180,17 @@ def change(
                 f"Managed Smart Router for the CLI and local Desktop Code is {'enabled' if enabled else 'disabled'}. Restart Claude Code (requires 2.1.325+)."
             )
         return
-    _apply(ctx, names, enabled)
+    _apply(names, enabled)
 
 
-def interactive(ctx: typer.Context) -> None:
+def interactive() -> None:
     current = _enabled()
     selected = _select("Select agents where Smart Router should be enabled:", selected=current)
     if selected is None:
         return
     chosen = set(selected)
-    _apply(ctx, sorted(current - chosen), False)
-    _apply(ctx, sorted(chosen - current), True)
+    _apply(sorted(current - chosen), False)
+    _apply(sorted(chosen - current), True)
 
 
 def status(*, machine: bool = False) -> None:
@@ -178,17 +208,13 @@ def status(*, machine: bool = False) -> None:
         return
     current = _enabled()
     for name, label in TARGETS.items():
-        value = (
-            "not yet supported"
-            if name not in SUPPORTED
-            else "on (preference)"
-            if name in current
-            else "off (preference)"
-        )
+        if name not in SUPPORTED:
+            value = "not yet supported"
+        else:
+            source = _cowork_source() if name == "cowork" else "preference"
+            value = f"{'on' if name in current else 'off'} ({source})"
         if name == "claude" and managed:
             value = "on (managed)" if name in current else "off (user override)"
         if name in {"codex", "codex-desktop"}:
             value += " (native sessions do not expose the routing workspace)"
-        if name == "cowork":
-            value = value.replace("preference", _cowork_source())
         typer.echo(f"{label}: {value}")
