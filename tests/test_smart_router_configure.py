@@ -147,6 +147,13 @@ def test_configure_checkbox_changes_only_configured_targets(monkeypatch, selecti
     assert not prompts
     controls.offer_installation({"claude"})
     assert prompts == [([("install", "Install Smart Router")], ["install"])]
+    # A machine with no install starts unchecked, so Enter keeps the current setup.
+    monkeypatch.setattr(controls, "_installed", lambda: set())
+    prompts.clear()
+    controls.offer_installation({"claude"})
+    assert prompts == [([("install", "Install Smart Router")], [])]
+    applied.clear()
+    controls.offer_installation({"claude"})
     if action is None:
         assert not applied
     else:

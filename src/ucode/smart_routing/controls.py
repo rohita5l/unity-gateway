@@ -341,7 +341,7 @@ def offer_installation(configured_tools: set[str], *, machine: bool = False) -> 
             return
         supported = {"claude"}
         try:
-            managed_native_claude.active_policy()
+            installed = bool(managed_native_claude.active_policy())
         except (OSError, RuntimeError, ValueError) as exc:
             typer.echo(
                 f"Agent setup completed. Repair the managed Claude installation: {exc}", err=True
@@ -357,10 +357,14 @@ def offer_installation(configured_tools: set[str], *, machine: bool = False) -> 
             )
         if not supported:
             return
+        installed = bool(_installed() & supported)
+    # Opt-in: the box starts checked only to refresh an existing install, so accepting the
+    # default keeps the current setup. Removal is an explicit CLI action.
     selected = prompt_for_multi_selection(
-        "Additional features", [("install", "Install Smart Router")], preselected=["install"]
+        "Additional features",
+        [("install", "Install Smart Router")],
+        preselected=["install"] if installed else [],
     )
-    # The general configure checkbox is opt-in. Removal is an explicit CLI action.
     if not selected:
         return
     try:
