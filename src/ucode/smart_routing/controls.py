@@ -357,7 +357,8 @@ def offer_installation(configured_tools: set[str], *, machine: bool = False) -> 
             )
         if not supported:
             return
-        installed = bool(_installed() & supported)
+        # Checked only when every offered target is installed: Enter installs all of them.
+        installed = supported <= _installed()
     # Opt-in: the box starts checked only to refresh an existing install, so accepting the
     # default keeps the current setup. Removal is an explicit CLI action.
     selected = prompt_for_multi_selection(
