@@ -398,3 +398,32 @@ def test_disable_from_another_workspace_opts_out_of_the_managed_hook(
     if a_has_block:
         assert full["workspaces"][a_key] == before
     assert routed()
+
+
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="POSIX managed Claude")
+def test_personal_uninstall_keeps_a_managed_chat_opt_out(machine, monkeypatch):
+    from ucode import state
+    from ucode.smart_routing import native_sessions
+
+    path, doc = machine
+    managed.set_enabled(True)
+    payload = _routing_payload(monkeypatch, path)
+
+    def routed() -> bool:
+        return (
+            native.route(payload, doc["env"], managed=True, host=HOST, workspace_id="123")
+            is not None
+        )
+
+    state.save_state({"workspace": HOST, "workspace_id": "123"})
+    assert routed()
+    native_sessions.control("claude", workspace.workspace_key(HOST, "123"), "new", True, "off")
+    assert not routed()
+    # A personal install for workspace B, then its uninstall while B is selected.
+    state.save_state({"workspace": HOST, "workspace_id": "456"})
+    native._manifest_path().parent.mkdir(parents=True, exist_ok=True)
+    native._manifest_path().write_text("{}")
+    native.uninstall()
+    assert not native._manifest_path().exists()
+    assert (path.parent / managed.DROP_IN).exists()
+    assert not routed()
