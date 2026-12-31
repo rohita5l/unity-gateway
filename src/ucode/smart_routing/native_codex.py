@@ -8,6 +8,7 @@ import os
 import time
 import tomllib
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -30,6 +31,8 @@ from ucode.state import get_model_location, get_provider_service, load_state
 from ucode.workspace import pin, workspace_id_args
 
 HOOK = "codex-native-router-hook"
+_EARLIER_DEFAULTS_KEPT = 8
+_HEADER_LIMIT = 1 << 16
 
 
 def _pref_path() -> Path:
@@ -215,6 +218,12 @@ def set_enabled(enabled: bool, *, default_enabled: bool = True, refresh: bool = 
                 enabled_at=old["enabled_at"] if same else time.time(),
                 default_enabled=default_enabled,
             )
+            # A refresh changes the default for new chats only. Chats started before it keep theirs.
+            earlier = list(old.get("earlier_defaults", [])) if same else []
+            if same and (old.get("default_enabled", True) is True) != default_enabled:
+                earlier = [*earlier, [time.time(), old.get("default_enabled", True) is True]]
+            if earlier:
+                new["earlier_defaults"] = earlier[-_EARLIER_DEFAULTS_KEPT:]
             # Retain an inert cleanup record if either subsequent write is interrupted.
             previous = old.get("skill_digest") if old.get("hooks_path") == str(selected) else None
             if not same:
@@ -236,12 +245,36 @@ def set_enabled(enabled: bool, *, default_enabled: bool = True, refresh: bool = 
             release_file_lock(lock)
 
 
+def _session_started(payload: dict) -> float | None:
+    """Start time from the rollout's session_meta header, or None if it can't be read."""
+    try:
+        with Path(payload["transcript_path"]).open("rb") as stream:
+            first = json.loads(stream.readline(_HEADER_LIMIT))
+        meta = first["payload"]
+        if first["type"] != "session_meta" or meta.get("id") != payload.get("session_id"):
+            return None
+        return datetime.fromisoformat(meta["timestamp"]).timestamp()
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+
+
+def _session_default(pref: dict, payload: dict) -> bool:
+    earlier = pref.get("earlier_defaults") or []
+    if earlier:
+        started = _session_started(payload)
+        for until, value in earlier:
+            # A chat whose start can't be read is treated as open before the refresh.
+            if started is None or started < until:
+                return value is True
+    return pref.get("default_enabled", True) is True
+
+
 def _session_enabled(pref: dict, payload: dict) -> bool:
     return native_sessions.enabled(
         "codex",
         pref["generation"],
         payload.get("session_id"),
-        pref.get("default_enabled", True) is True,
+        _session_default(pref, payload),
     )
 
 
@@ -264,7 +297,7 @@ def _prompt_control(pref: dict, payload: dict) -> dict | None:
         "codex",
         pref["generation"],
         payload.get("session_id"),
-        pref.get("default_enabled", True) is True,
+        _session_default(pref, payload),
         parts[1],
     )
     return {
