@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 from pathlib import Path
 
 import httpx
@@ -307,6 +308,9 @@ def direct(configured, monkeypatch):
     monkeypatch.setattr(skills, "_skills_source", lambda: Path(__file__).parents[1] / "skills")
     monkeypatch.delenv(session_env.SESSION_ENV_VAR, raising=False)
     monkeypatch.setattr(codex_direct, "load_managed_state", lambda _: None)
+    # The hook runs under a plain `codex` with no override flags unless a test says otherwise.
+    monkeypatch.setattr(codex_direct, "_codex_owner", lambda: [4242])
+    monkeypatch.setattr(codex_direct, "_argv", lambda pid: ["codex"])
     monkeypatch.setattr(native_codex, "pin", lambda *_: None)
     monkeypatch.setattr(native_codex.background_service, "listener", lambda _: None)
     monkeypatch.setattr(
@@ -827,3 +831,122 @@ def test_direct_hook_cli_delivery(direct, monkeypatch, mode):
         assert json.loads(reply.output)["hookSpecificOutput"]["updatedInput"]["model"] == MODEL
     else:
         assert not reply.output.strip()
+
+
+def _routable(direct, monkeypatch):
+    native_codex.set_enabled(True)
+    monkeypatch.setattr(native_codex, "launch_token", lambda *a, **kw: "synthetic")
+    monkeypatch.setattr(
+        native_codex.codex_routing,
+        "validate_codex_model_list",
+        lambda *a, **kw: {"routing_disabled": False},
+    )
+    monkeypatch.setattr(
+        native_codex.codex_routing,
+        "request_routing_decision",
+        lambda *a, **kw: (RoutingDecision(MODEL), None),
+    )
+    return _transcript(direct)
+
+
+def test_direct_routes_when_codex_loaded_the_files_it_read(direct, monkeypatch):
+    payload = _routable(direct, monkeypatch)
+    result = native_codex.route(payload, HOST, WS)
+    assert result["hookSpecificOutput"]["updatedInput"]["model"] == MODEL
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["codex", "-c", 'model_provider="other"'],
+        ["codex", "-cmodel_provider=other"],
+        ["codex", "--config", "model_providers.Databricks.base_url=x"],
+        ["codex", "--config=model_provider=other"],
+        ["codex", "-p", "work"],
+        ["codex", "--profile", "work"],
+        ["codex", "--profile=work"],
+        ["codex", "--oss"],
+        ["codex", "exec", "--oss", "task"],
+    ],
+)
+def test_direct_keeps_native_spawn_under_a_runtime_override(direct, monkeypatch, argv):
+    from ucode.smart_routing import codex_direct
+
+    payload = _routable(direct, monkeypatch)
+    monkeypatch.setattr(codex_direct, "_argv", lambda pid: argv)
+    assert native_codex.route(payload, HOST, WS) is None
+
+
+def test_direct_checks_the_node_wrapper_argv_too(direct, monkeypatch):
+    from ucode.smart_routing import codex_direct
+
+    payload = _routable(direct, monkeypatch)
+    monkeypatch.setattr(codex_direct, "_codex_owner", lambda: [1, 2])
+    argv = {1: ["codex"], 2: ["node", "/usr/lib/codex/bin/codex.js", "--oss"]}
+    monkeypatch.setattr(codex_direct, "_argv", lambda pid: argv[pid])
+    assert native_codex.route(payload, HOST, WS) is None
+
+
+def test_direct_keeps_native_spawn_after_config_edit_since_session_start(direct, monkeypatch):
+    import os
+    import time
+
+    payload = _routable(direct, monkeypatch)
+    later = time.time() + 60
+    os.utime(direct / "config.toml", (later, later))
+    assert native_codex.route(payload, HOST, WS) is None
+
+
+@pytest.mark.parametrize("error", [ValueError("no codex owner"), OSError("no argv")])
+def test_direct_keeps_native_spawn_when_the_owner_cannot_be_read(direct, monkeypatch, error):
+    from ucode.smart_routing import codex_direct
+
+    def fail(*_args):
+        raise error
+
+    payload = _routable(direct, monkeypatch)
+    monkeypatch.setattr(codex_direct, "_codex_owner", fail)
+    assert native_codex.route(payload, HOST, WS) is None
+    monkeypatch.setattr(codex_direct, "_codex_owner", lambda: [4242])
+    monkeypatch.setattr(codex_direct, "_argv", fail)
+    assert native_codex.route(payload, HOST, WS) is None
+
+
+def test_real_parent_walk_outside_codex_keeps_native_spawn(direct, monkeypatch):
+    from ucode.smart_routing import codex_admin, codex_direct
+
+    payload = _routable(direct, monkeypatch)
+    monkeypatch.setattr(codex_direct, "_codex_owner", _REAL_CODEX_OWNER)
+    monkeypatch.setattr(codex_admin, "_parent", lambda pid: (1, "python3"))
+    assert native_codex.route(payload, HOST, WS) is None
+    monkeypatch.setattr(codex_admin, "_parent", lambda pid: (pid + 1, "bash"))
+    assert native_codex.route(payload, HOST, WS) is None
+
+
+def test_override_scan_ignores_task_text_after_double_dash():
+    from ucode.smart_routing import codex_direct
+
+    assert not codex_direct._overrides(["codex", "exec", "--", "-c is in the task"])
+    assert not codex_direct._overrides(["codex", "resume", "thread"])
+    assert codex_direct._overrides(["codex", "-c", "x=1", "--", "task"])
+
+
+def _unpatched_owner():
+    from ucode.smart_routing import codex_direct
+
+    return codex_direct._codex_owner
+
+
+_REAL_CODEX_OWNER = _unpatched_owner()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_argv_reads_the_process_command_line():
+    import os
+
+    from ucode.smart_routing import codex_direct
+
+    assert (
+        codex_direct._argv(os.getpid())[0].endswith(("python", "python3"))
+        or "python" in (codex_direct._argv(os.getpid())[0])
+    )
