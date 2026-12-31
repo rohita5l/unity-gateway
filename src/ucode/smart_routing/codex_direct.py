@@ -151,14 +151,15 @@ def _argv(pid: int) -> list[str]:
             check=True,
             text=True,
         )
-        # Whitespace split can only add tokens, which can only turn routing off.
+        # ps joins argv with spaces, so a split can invent tokens; _overrides scans all of them.
         return result.stdout.split()
     raise OSError("Codex argv is not readable on this platform")
 
 
-def _overrides(argv: list[str]) -> bool:
+def _overrides(argv: list[str], *, stop_at_separator: bool = True) -> bool:
+    # Only an exact argv (Linux /proc) can trust "--": from ps it may sit inside a quoted argument.
     for arg in argv[1:]:
-        if arg == "--":
+        if arg == "--" and stop_at_separator:
             break
         if any(arg == flag or arg.startswith(f"{flag}=") for flag in _OVERRIDE_FLAGS):
             return True
@@ -197,16 +198,44 @@ def _config_paths(home: Path) -> list[Path]:
     ]
 
 
-def _loaded_as_read(home: Path, started: float) -> bool:
+# Project layers that can change the provider connection() checked.
+_PROJECT_KEYS = ("model_provider", "model_providers", "profile")
+
+
+def _project_layers(home: Path, cwd: object) -> list[Path] | None:
+    """Project .codex/config.toml layers Codex loads from the session cwd up; None if any could move the provider."""
+    if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+        return None
+    user = (home / "config.toml").resolve()
+    layers = []
+    for directory in (Path(cwd), *Path(cwd).parents):
+        project = directory / ".codex" / "config.toml"
+        try:
+            if not project.exists() or project.resolve() == user:
+                continue
+            doc = tomllib.loads(project.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        if any(key in doc for key in _PROJECT_KEYS):
+            return None
+        layers.append(project)
+    return layers
+
+
+def _loaded_as_read(home: Path, started: float, cwd: object) -> bool:
     """Proof that Codex loaded the files connection() read, with no runtime override."""
     if sys.platform == "win32":
         return False
+    exact = sys.platform.startswith("linux")
     try:
-        if any(_overrides(_argv(pid)) for pid in _codex_owner()):
+        if any(_overrides(_argv(pid), stop_at_separator=exact) for pid in _codex_owner()):
             return False
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
-    for path in _config_paths(home):
+    projects = _project_layers(home, cwd)
+    if projects is None:
+        return False
+    for path in [*_config_paths(home), *projects]:
         try:
             if path.stat().st_mtime > started:
                 return False
@@ -215,10 +244,11 @@ def _loaded_as_read(home: Path, started: float) -> bool:
     return True
 
 
-def _session_start(payload: dict) -> float:
+def _session_meta(payload: dict) -> tuple[float, object]:
+    """The rollout's start time and cwd, from its session_meta header."""
     with Path(payload["transcript_path"]).open("rb") as stream:
-        first = json.loads(stream.readline(_READ_LIMIT))
-    return datetime.fromisoformat(first["payload"]["timestamp"]).timestamp()
+        meta = json.loads(stream.readline(_READ_LIMIT))["payload"]
+    return datetime.fromisoformat(meta["timestamp"]).timestamp(), meta.get("cwd")
 
 
 def _matches_transcript(payload: dict, home: Path, enabled_at: float) -> bool:
@@ -296,7 +326,7 @@ def claim(pref: dict, payload: dict, home: Path) -> bool:
     try:
         if not _matches_transcript(payload, home, pref["enabled_at"]):
             return False
-        if not _loaded_as_read(home, _session_start(payload)):
+        if not _loaded_as_read(home, *_session_meta(payload)):
             return False
     except (
         OSError,
