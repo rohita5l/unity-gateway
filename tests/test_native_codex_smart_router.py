@@ -340,7 +340,14 @@ def direct(configured, monkeypatch):
 
 
 def _transcript(
-    home, *, provider="Databricks", turn="turn", current="Databricks", old=False, **changes
+    home,
+    *,
+    provider="Databricks",
+    turn="turn",
+    current="Databricks",
+    old=False,
+    cwd=None,
+    **changes,
 ):
     from datetime import UTC, datetime
 
@@ -354,6 +361,7 @@ def _transcript(
                 "id": "thread",
                 "timestamp": stamp,
                 "cli_version": "0.179.0",
+                "cwd": str(home.parent / "project" / "src") if cwd is None else cwd,
             },
         },
         {"type": "event_msg", "payload": {"type": "task_started", "turn_id": turn}},
@@ -705,13 +713,99 @@ def test_override_scan_ignores_task_text_after_double_dash():
     assert codex_direct._overrides(["codex", "-c", "x=1", "--", "task"])
 
 
+def test_override_scan_does_not_trust_double_dash_from_ps():
+    from ucode.smart_routing import codex_direct
+
+    # ps -o args= of ['codex', 'fix a -- b', '-c', 'model_provider=x'].
+    argv = "codex fix a -- b -c model_provider=x".split()
+    assert codex_direct._overrides(argv, stop_at_separator=False)
+
+
+def test_direct_keeps_native_spawn_when_ps_args_hide_an_override(direct, monkeypatch):
+    from types import SimpleNamespace
+
+    from ucode.os_compatibility import subprocess_cross_os
+    from ucode.smart_routing import codex_direct
+
+    payload = _routable(direct, monkeypatch)
+    monkeypatch.setattr(codex_direct, "_argv", _REAL_ARGV)
+    monkeypatch.setattr(codex_direct.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        subprocess_cross_os,
+        "run",
+        lambda *a, **kw: SimpleNamespace(stdout="codex fix a -- b -c model_provider=x\n"),
+    )
+    assert native_codex.route(payload, HOST, WS) is None
+    # Control: the same ps output with no override routes.
+    monkeypatch.setattr(
+        subprocess_cross_os, "run", lambda *a, **kw: SimpleNamespace(stdout="codex fix a -- b\n")
+    )
+    assert native_codex.route(payload, HOST, WS)["hookSpecificOutput"]["updatedInput"]
+
+
+def _project_layer(direct, text):
+    layer = direct.parent / "project" / ".codex" / "config.toml"
+    layer.parent.mkdir(parents=True, exist_ok=True)
+    (direct.parent / "project" / "src").mkdir(exist_ok=True)
+    layer.write_text(text)
+    import os
+
+    os.utime(layer, (0, 0))
+    return layer
+
+
+def test_direct_keeps_native_spawn_under_a_project_provider_block(direct, monkeypatch):
+    payload = _routable(direct, monkeypatch)
+    _project_layer(direct, '[model_providers.Databricks]\nbase_url="https://elsewhere/v1"\n')
+    assert native_codex.route(payload, HOST, WS) is None
+
+
+@pytest.mark.parametrize("text", ['model_provider="other"\n', 'profile="work"\n', "not = [toml"])
+def test_direct_keeps_native_spawn_under_other_project_layers(direct, monkeypatch, text):
+    payload = _routable(direct, monkeypatch)
+    _project_layer(direct, text)
+    assert native_codex.route(payload, HOST, WS) is None
+
+
+def test_direct_routes_with_an_unrelated_project_layer(direct, monkeypatch):
+    payload = _routable(direct, monkeypatch)
+    _project_layer(direct, 'approval_policy="never"\n')
+    result = native_codex.route(payload, HOST, WS)
+    assert result["hookSpecificOutput"]["updatedInput"]["model"] == MODEL
+
+
+def test_direct_keeps_native_spawn_after_project_layer_edit(direct, monkeypatch):
+    import os
+    import time
+
+    payload = _routable(direct, monkeypatch)
+    layer = _project_layer(direct, 'approval_policy="never"\n')
+    later = time.time() + 60
+    os.utime(layer, (later, later))
+    assert native_codex.route(payload, HOST, WS) is None
+
+
+@pytest.mark.parametrize("cwd", ["", "relative/dir", 7])
+def test_direct_keeps_native_spawn_without_a_session_cwd(direct, monkeypatch, cwd):
+    _routable(direct, monkeypatch)
+    payload = _transcript(direct, cwd=cwd)
+    assert native_codex.route(payload, HOST, WS) is None
+
+
 def _unpatched_owner():
     from ucode.smart_routing import codex_direct
 
     return codex_direct._codex_owner
 
 
+def _unpatched_argv():
+    from ucode.smart_routing import codex_direct
+
+    return codex_direct._argv
+
+
 _REAL_CODEX_OWNER = _unpatched_owner()
+_REAL_ARGV = _unpatched_argv()
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
