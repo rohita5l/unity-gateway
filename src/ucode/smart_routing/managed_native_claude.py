@@ -132,8 +132,29 @@ def active_policy() -> dict | None:
     if hook.read_text(encoding="utf-8") != _drop_in(state, executable):
         return None
     defaults = _read(path.parent / DEFAULTS)
-    state[native.DEFAULT_KEY] = defaults is None or json.loads(defaults) == {"enabled": True}
+    doc = {} if defaults is None else json.loads(defaults)
+    if not isinstance(doc, dict):
+        raise ValueError(f"Invalid Smart Router default: {path.parent / DEFAULTS}")
+    state[native.DEFAULT_KEY] = doc.get("enabled", True) is True
+    if isinstance(doc.get("earlier"), list):
+        state[native.EARLIER_KEY] = doc["earlier"]
     return state
+
+
+def _defaults(root: Path, enabled: bool) -> str:
+    """Record the previous default so open chats keep it (native._session_default)."""
+    doc: dict = {"enabled": enabled}
+    previous = _read(root / DEFAULTS)
+    try:
+        old = None if previous is None else json.loads(previous)
+    except ValueError:
+        old = None
+    if isinstance(old, dict):
+        history = {native.EARLIER_KEY: old.get("earlier")}
+        native.record_default_change(history, old.get("enabled", True) is True, enabled)
+        if history.get(native.EARLIER_KEY):
+            doc["earlier"] = history[native.EARLIER_KEY]
+    return json.dumps(doc) + "\n"
 
 
 def _artifacts(path: Path, use_policy_default: bool) -> dict[Path, str]:
@@ -143,11 +164,8 @@ def _artifacts(path: Path, use_policy_default: bool) -> dict[Path, str]:
     state, executable = _policy(path)
     files = {SKILL: _skill(executable)}
 
-    files[DEFAULTS] = (
-        json.dumps(
-            {"enabled": not use_policy_default or smart_router_policy_default(state, "claude")}
-        )
-        + "\n"
+    files[DEFAULTS] = _defaults(
+        path.parent, not use_policy_default or smart_router_policy_default(state, "claude")
     )
     for model in state[native.MODELS_KEY]:
         agent = Path(".claude/agents") / f"{_routed_claude_agent_slug(model)}.md"
