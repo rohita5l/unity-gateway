@@ -671,6 +671,16 @@ def test_codex_install_honors_agent_policy_and_removal(direct, scope, policy, mo
     assert not (direct / "skills/smart-router/SKILL.md").exists()
 
 
+def _rollout(home, session):
+    from datetime import UTC, datetime
+
+    path = home / "sessions" / f"rollout-2026-{session}.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    meta = {"id": session, "timestamp": datetime.now(UTC).isoformat()}
+    path.write_text(json.dumps({"type": "session_meta", "payload": meta}) + "\n")
+    return path
+
+
 def test_install_all_refresh_keeps_codex_chat_and_deduplicates_hooks(direct, monkeypatch):
     from ucode import state
 
@@ -684,10 +694,29 @@ def test_install_all_refresh_keeps_codex_chat_and_deduplicates_hooks(direct, mon
     assert _control("$smart-router on")
     payload = _transcript(direct)
     hooks = (direct / "hooks.json").read_bytes()
+    open_chat = _rollout(direct, "open")
+    from ucode import managed_config
+
+    # The workspace default turns on between the two installs.
+    monkeypatch.setattr(managed_config, "smart_router_policy_default", lambda *a, **kw: True)
     repeat = runner.invoke(cli.app, command)
     assert repeat.exit_code == 0, repeat.output
     assert hooks == (direct / "hooks.json").read_bytes()
     assert "is on" in _control("$smart-router status")["hookSpecificOutput"]["additionalContext"]
+    # An open chat with no toggle keeps the old default; a chat started after the refresh gets the new one.
+    status = {
+        name: _control("$smart-router status", session_id=name, transcript_path=str(path))[
+            "hookSpecificOutput"
+        ]["additionalContext"]
+        for name, path in (
+            ("open", open_chat),
+            ("fresh", _rollout(direct, "fresh")),
+            ("unreadable", direct / "sessions" / "missing.jsonl"),
+        )
+    }
+    assert "is off" in status["open"]
+    assert "is on" in status["fresh"]
+    assert "is off" in status["unreadable"]
     monkeypatch.setattr(native_codex, "launch_token", lambda *a, **kw: "synthetic")
     monkeypatch.setattr(
         native_codex.codex_routing,
