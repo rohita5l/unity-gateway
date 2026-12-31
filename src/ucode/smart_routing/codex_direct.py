@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import time
 import tomllib
 from dataclasses import dataclass
@@ -130,6 +132,95 @@ def connection(state: dict, home: Path) -> Connection | None:
         return None
 
 
+# Flags that make Codex load a provider, profile or config other than the files we read.
+_OVERRIDE_FLAGS = ("-c", "--config", "-p", "--profile", "--oss")
+
+
+def _argv(pid: int) -> list[str]:
+    if sys.platform.startswith("linux"):
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return [part.decode(errors="replace") for part in raw.split(b"\0") if part]
+    if sys.platform == "darwin":
+        from ucode.os_compatibility import subprocess_cross_os
+
+        result = subprocess_cross_os.run(
+            ["/bin/ps", "-ww", "-o", "args=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=True,
+            text=True,
+        )
+        # Whitespace split can only add tokens, which can only turn routing off.
+        return result.stdout.split()
+    raise OSError("Codex argv is not readable on this platform")
+
+
+def _overrides(argv: list[str]) -> bool:
+    for arg in argv[1:]:
+        if arg == "--":
+            break
+        if any(arg == flag or arg.startswith(f"{flag}=") for flag in _OVERRIDE_FLAGS):
+            return True
+        # Short flags with an attached value: -ckey=value, -pprofile.
+        if len(arg) > 2 and arg[0] == "-" and arg[1] in "cp":
+            return True
+    return False
+
+
+def _codex_owner() -> list[int]:
+    """The codex process that runs this hook, plus its node wrapper if any (as codex_admin._owns_hook walks)."""
+    from ucode.smart_routing.codex_admin import _parent
+
+    current = os.getppid()
+    for _ in range(4):
+        parent, command = _parent(current)
+        if command in ("codex", "codex.exe"):
+            _, wrapper = _parent(parent)
+            return [current, parent] if wrapper in ("node", "node.exe") else [current]
+        if command not in ("sh", "bash", "dash", "zsh"):
+            raise ValueError("No codex process owns this hook")
+        current = parent
+    raise ValueError("No codex process owns this hook")
+
+
+def _config_paths(home: Path) -> list[Path]:
+    return [
+        path
+        for path in (
+            codex.codex_system_config_path(),
+            home / "config.toml",
+            codex.codex_managed_config_path(),
+            managed_files.CODEX_SYSTEM_REQUIREMENTS_PATH,
+        )
+        if path is not None
+    ]
+
+
+def _loaded_as_read(home: Path, started: float) -> bool:
+    """Proof that Codex loaded the files connection() read, with no runtime override."""
+    if sys.platform == "win32":
+        return False
+    try:
+        if any(_overrides(_argv(pid)) for pid in _codex_owner()):
+            return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    for path in _config_paths(home):
+        try:
+            if path.stat().st_mtime > started:
+                return False
+        except FileNotFoundError:
+            continue
+    return True
+
+
+def _session_start(payload: dict) -> float:
+    with Path(payload["transcript_path"]).open("rb") as stream:
+        first = json.loads(stream.readline(_READ_LIMIT))
+    return datetime.fromisoformat(first["payload"]["timestamp"]).timestamp()
+
+
 def _matches_transcript(payload: dict, home: Path, enabled_at: float) -> bool:
     # Read only a bounded header and tail of the local root thread's rollout.
     thread = payload["session_id"]
@@ -204,6 +295,8 @@ def claim(pref: dict, payload: dict, home: Path) -> bool:
         return False
     try:
         if not _matches_transcript(payload, home, pref["enabled_at"]):
+            return False
+        if not _loaded_as_read(home, _session_start(payload)):
             return False
     except (
         OSError,
