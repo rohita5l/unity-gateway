@@ -2626,7 +2626,8 @@ def test_disable_all_saves_cowork_opt_out_over_a_later_managed_default(cowork_cl
     publish(True)
     assert not cowork_routing.is_enabled(state.load_state())
     status = runner.invoke(cli.app, ["smart-router", "status"])
-    assert "Cowork: off" in status.output and "managed default" not in status.output
+    assert "Claude Desktop Cowork: not installed" in status.output
+    assert "managed default" not in status.output
     assert not (root / cowork_routing.CONFIG_FILENAME).exists()
 
 
