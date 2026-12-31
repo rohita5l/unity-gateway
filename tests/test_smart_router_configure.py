@@ -161,6 +161,33 @@ def test_configure_checkbox_changes_only_configured_targets(monkeypatch, selecti
         assert set(applied[0]["agents"].split(",")) == {"claude", "cowork"}
 
 
+@pytest.mark.parametrize(
+    ("installed", "preselected"),
+    [({"codex"}, []), ({"claude"}, []), (set(), []), ({"claude", "codex"}, ["install"])],
+)
+def test_configure_checkbox_unchecked_on_partial_install(monkeypatch, installed, preselected):
+    from ucode import ui
+
+    monkeypatch.setattr(controls, "_install_targets", lambda: {"claude", "codex"})
+    monkeypatch.setattr(controls, "_installed", lambda: set(installed))
+    prompts = []
+
+    def select(prompt, options, preselected):
+        prompts.append(preselected)
+        return list(preselected)
+
+    applied = []
+    monkeypatch.setattr(ui, "prompt_for_multi_selection", select)
+    monkeypatch.setattr(controls, "change", lambda **kwargs: applied.append(kwargs))
+    # Codex installed, Claude newly configured: Enter must not install Claude.
+    controls.offer_installation({"claude", "codex"})
+    assert prompts == [preselected]
+    if preselected:
+        assert set(applied[0]["agents"].split(",")) == {"claude", "codex"}
+    else:
+        assert not applied
+
+
 def test_configure_picker_cancel_preserves_preferences(monkeypatch):
     monkeypatch.setattr(controls, "_installed", lambda: {"cowork"})
     monkeypatch.setattr(controls, "_select", lambda *_a, **_k: None)
