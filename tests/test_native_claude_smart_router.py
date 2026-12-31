@@ -741,3 +741,74 @@ def test_disabling_other_workspace_preserves_active_hooks(native, monkeypatch):
     assert native_claude.HOOK_COMMAND in settings.read_text()
     assert native_claude._agent_path(MODEL).is_file()
     assert not other[native_claude.ENABLED_KEY]
+
+
+def test_reconfigure_keeps_the_default_an_open_claude_chat_started_with(native, monkeypatch):
+    from datetime import UTC, datetime
+
+    saved, settings = native
+    monkeypatch.delenv("UCODE_SESSION_ENV_FILE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"{WORKSPACE}/ai-gateway/anthropic")
+    env = {"ANTHROPIC_BASE_URL": f"{WORKSPACE}/ai-gateway/anthropic"}
+    calls = []
+    monkeypatch.setattr(
+        "ucode.smart_routing.prompt_route.router_hook_token",
+        lambda *_args, **_kw: calls.append("auth"),
+    )
+    monkeypatch.setattr(
+        native_claude, "save_state", lambda state: (saved.clear(), saved.update(state))
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(settings.parent))
+    projects = settings.parent / "projects" / "repo"
+    projects.mkdir(parents=True)
+    open_id, unreadable_id, fresh_id = (f"{n}0000000-0000-4000-8000-000000000000" for n in "123")
+
+    def chat(session, when):
+        path = projects / f"{session}.jsonl"
+        records = [{"type": "summary"}]
+        if when is not None:
+            stamp = datetime.fromtimestamp(when, UTC).isoformat()
+            records.append({"sessionId": session, "timestamp": stamp, "version": "2.1.325"})
+        records.append({"sessionId": session, "version": "2.1.325"})
+        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+        return {
+            "session_id": session,
+            "transcript_path": str(path),
+            "tool_name": "Agent",
+            "tool_input": {"prompt": "do the work"},
+        }
+
+    def routed(payload) -> bool:
+        calls.clear()
+        native_claude.route(payload, env)
+        return bool(calls)
+
+    native_claude.set_enabled(True, default_enabled=True)
+    clock = [1_900_000_000.0]
+    monkeypatch.setattr(native_claude.time, "time", lambda: clock[0])
+    open_chat = chat(open_id, clock[0] - 60)
+    unreadable = chat(unreadable_id, None)
+    clock[0] += 120
+    native_claude.set_enabled(True, default_enabled=False)
+    fresh = chat(fresh_id, clock[0] + 60)
+
+    assert native_claude.session_control("status", open_id) == "on"
+    assert native_claude.session_control("status", unreadable_id) == "on"
+    assert native_claude.session_control("status", "4" + open_id[1:]) == "on"
+    # Not a UUID: never globbed, so it keeps the old default.
+    assert native_claude._transcript("*") is None
+    assert native_claude.session_control("status", "first") == "on"
+    assert native_claude.session_control("status", fresh_id) == "off"
+    assert routed(open_chat) and routed(unreadable)
+    assert not routed(fresh)
+    # A per-chat toggle still wins over either default.
+    assert native_claude.session_control("off", open_id) == "off"
+    assert not routed(open_chat)
+    # Re-running configure with the same default adds no entry; disabling clears the history.
+    native_claude.set_enabled(True, default_enabled=False)
+    assert len(saved[native_claude.EARLIER_KEY]) == 1
+    native_claude.set_enabled(False)
+    native_claude.set_enabled(True, default_enabled=False)
+    assert native_claude.EARLIER_KEY not in saved
+    assert native_claude.session_control("status", unreadable_id) == "off"

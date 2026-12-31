@@ -801,6 +801,7 @@ def configure_shared_state(
             "cowork_smart_router_installed",
             "claude_native_smart_routing_enabled",
             "claude_native_smart_routing_default",
+            "claude_native_smart_routing_earlier_defaults",
             "claude_native_smart_routing_models",
             ENABLED_STATE_KEY,
             CLAUDE_SERVER_SIDE_WEB_SEARCH_STATE_KEY,

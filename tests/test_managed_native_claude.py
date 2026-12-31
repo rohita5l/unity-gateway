@@ -427,3 +427,50 @@ def test_personal_uninstall_keeps_a_managed_chat_opt_out(machine, monkeypatch):
     assert not native._manifest_path().exists()
     assert (path.parent / managed.DROP_IN).exists()
     assert not routed()
+
+
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="POSIX managed Claude")
+def test_machine_default_change_keeps_open_chats_on_their_start_default(
+    machine, monkeypatch, tmp_path
+):
+    from datetime import UTC, datetime
+
+    from ucode import managed_config
+
+    path, _ = machine
+    enabled = [True]
+    monkeypatch.setattr(
+        managed_config,
+        "load_managed_state",
+        lambda _key: {"enabled_agents": {"claude": {"smart_routing_enabled": enabled[0]}}},
+    )
+    clock = [1_900_000_000.0]
+    monkeypatch.setattr(native.time, "time", lambda: clock[0])
+
+    def chat(name, when):
+        transcript = tmp_path / f"{name}.jsonl"
+        record = {"sessionId": name, "version": "2.1.325"}
+        if when is not None:
+            record["timestamp"] = datetime.fromtimestamp(when, UTC).isoformat()
+        transcript.write_text(json.dumps(record) + "\n")
+        return name, str(transcript)
+
+    managed.set_enabled(True, use_policy_default=True)
+    assert native.EARLIER_KEY not in managed.active_policy()
+    open_chat, unreadable = chat("open", clock[0] - 60), chat("unknown", None)
+    clock[0] += 120
+    enabled[0] = False
+    managed.set_enabled(True, use_policy_default=True)
+    fresh = chat("fresh", clock[0] + 60)
+    policy = managed.active_policy()
+    assert policy[native.DEFAULT_KEY] is False
+    assert policy[native.EARLIER_KEY] == [[clock[0], True]]
+    assert native._session_default(policy, *open_chat) is True
+    assert native._session_default(policy, *unreadable) is True
+    assert native._session_default(policy, *fresh) is False
+    # The same default again adds nothing; a reinstall after disable starts clean.
+    managed.set_enabled(True, use_policy_default=True)
+    assert len(managed.active_policy()[native.EARLIER_KEY]) == 1
+    managed.set_enabled(False)
+    managed.set_enabled(True, use_policy_default=True)
+    assert native.EARLIER_KEY not in managed.active_policy()
