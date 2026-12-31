@@ -341,8 +341,20 @@ def cleanup() -> None:
         if not path.is_symlink() and not path.parent.is_symlink() and path.is_file():
             if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == digest:
                 path.unlink()
-    native_sessions.cleanup("claude")
+    if not _managed_hook_active():
+        # Markers are keyed by a hash of scope and session, so they can't be split
+        # by workspace. Keep them all while a machine hook can still read them.
+        native_sessions.cleanup("claude")
     manifest.unlink()
+
+
+def _managed_hook_active() -> bool:
+    from ucode.smart_routing.managed_native_claude import active_policy
+
+    try:
+        return active_policy() is not None
+    except Exception:
+        return True  # An unreadable machine install may still run; keep its opt-outs.
 
 
 def _set_policy_opt_out(policy: dict, enabled: bool) -> None:
