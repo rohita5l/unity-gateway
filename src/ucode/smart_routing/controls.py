@@ -95,10 +95,19 @@ def configure_cowork(state: dict, action: str) -> None:
     print_success(f"Cowork Smart Routing is {action}. Quit and reopen Claude Desktop.")
 
 
-def _apply(names: list[str], enabled: bool) -> None:
+def _workspace(state: dict) -> tuple:
+    return state.get("workspace"), state.get("workspace_id"), state.get("profile")
+
+
+def _apply(names: list[str], enabled: bool, *, shown: tuple | None = None) -> None:
     # Reuse the Cowork command's workspace-scoped state and plugin lifecycle.
     from ucode.state import load_state
+    from ucode.ui import print_err
 
+    if shown is not None and _workspace(load_state()) != shown:
+        # A picker answer applies only to the workspace it was shown for.
+        print_err("The selected workspace changed while the picker was open. Nothing was saved.")
+        raise typer.Exit(1)
     failed = False
     if "claude" in names:
         from ucode.smart_routing import native_claude
@@ -151,9 +160,11 @@ def change(
         agents = ",".join(targets)
     if agents is not None and all_agents:
         raise typer.BadParameter("Choose --all or --agents.")
+    shown = None
     if all_agents:
         names = [name for name in TARGETS if name in supported]
         if not enabled and not machine:
+            # Nothing to turn off is a no-op, not a setup error.
             current = _enabled()
             names = [name for name in names if name in current]
             if "cowork" not in names:
@@ -178,6 +189,9 @@ def change(
                 f"Direct-launch Smart Router is not available for: {', '.join(unavailable)}."
             )
     else:
+        from ucode.state import load_state
+
+        shown = _workspace(load_state())
         names = _select(
             f"Select agents to {'enable' if enabled else 'disable'}:", supported=supported
         )
@@ -196,17 +210,20 @@ def change(
                 f"Managed Smart Router for the CLI and local Desktop Code is {'enabled' if enabled else 'disabled'}. Restart Claude Code (requires 2.1.325+)."
             )
         return
-    _apply(names, enabled)
+    _apply(names, enabled, shown=shown)
 
 
 def interactive() -> None:
+    from ucode.state import load_state
+
+    shown = _workspace(load_state())
     current = _enabled()
     selected = _select("Select agents where Smart Router should be enabled:", selected=current)
     if selected is None:
         return
     chosen = set(selected)
-    _apply(sorted(current - chosen), False)
-    _apply(sorted(chosen - current), True)
+    _apply(sorted(current - chosen), False, shown=shown)
+    _apply(sorted(chosen - current), True, shown=shown)
 
 
 def status(*, machine: bool = False) -> None:
