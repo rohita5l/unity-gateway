@@ -193,12 +193,14 @@ def _apply(
         raise typer.Exit(1)
 
 
-def _save_cowork_opt_out() -> None:
+def _save_cowork_opt_out(shown: tuple | None = None) -> None:
     """Pin Cowork off when it is off only by default, so a later managed default can't turn it on."""
     from ucode.agents.desktop import cowork_routing
     from ucode.state import load_state, save_state
 
     state = load_state()
+    if shown is not None and _workspace(state) != shown:
+        return  # A picker answer applies only to the workspace it was shown for.
     if isinstance(state.get(cowork_routing.ENABLED_STATE_KEY), bool):
         return
     if not state.get("workspace") or not state.get("profile"):
@@ -232,12 +234,6 @@ def change(
         raise typer.BadParameter("Choose --all or --agents.")
     if all_agents:
         names = [name for name in TARGETS if name in supported]
-        if not enabled and not machine and not uninstall:
-            # Nothing to turn off is a no-op, not a setup error.
-            current = _enabled()
-            names = [name for name in names if name in current]
-            if "cowork" not in names:
-                _save_cowork_opt_out()
         unavailable = [
             name for name in TARGETS if name not in supported and name != "codex-desktop"
         ]
@@ -278,9 +274,6 @@ def change(
         if not names:
             typer.echo("No agents selected. Nothing changed.")
             return
-    if not names:
-        typer.echo("Smart Router is already off. Nothing changed.")
-        return
     if machine:
         if "claude" in names:
             from ucode.smart_routing import managed_native_claude
@@ -294,6 +287,16 @@ def change(
                 f"Managed Smart Router for the CLI and local Desktop Code is {'enabled' if enabled else 'disabled'}. Restart Claude Code (requires 2.1.325+)."
             )
         return
+    if not enabled and not uninstall:
+        # Turning off Cowork when it is already off is a no-op, not a setup error. Other
+        # targets always run their off path, which keeps an opt-out a stale policy hides.
+        current = _enabled()
+        if "cowork" in names and "cowork" not in current:
+            _save_cowork_opt_out(shown)
+        names = [name for name in names if name != "cowork" or name in current]
+        if not names:
+            typer.echo("Smart Router is already off. Nothing changed.")
+            return
     _apply(names, enabled, uninstall=uninstall, shown=shown)
 
 

@@ -381,3 +381,18 @@ def test_personal_uninstall_keeps_a_managed_chat_opt_out(machine, monkeypatch):
     assert not native._manifest_path().exists()
     assert (path.parent / managed.DROP_IN).exists()
     assert not routed()
+
+
+@pytest.mark.parametrize("flags", [["--agents", "claude"], ["--all"]], ids=["named", "all"])
+def test_disable_keeps_the_claude_opt_out_under_a_stale_policy(monkeypatch, flags):
+    def stale():
+        raise RuntimeError("Missing managed agent")
+
+    # A stale policy makes status read Claude as off, but disable must still save the opt-out.
+    saved = {"workspace": HOST, "workspace_id": "123", "profile": "p"}
+    monkeypatch.setattr(managed, "active_policy", stale)
+    monkeypatch.setattr(native, "load_state", lambda: dict(saved))
+    monkeypatch.setattr(native, "save_state", saved.update)
+    result = CliRunner().invoke(cli.app, ["smart-router", "disable", *flags])
+    assert result.exit_code == 0, result.output
+    assert saved[native.ENABLED_KEY] is False
