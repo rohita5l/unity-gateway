@@ -2871,10 +2871,9 @@ def test_unified_smart_router_picker_managed_default_cowork(cowork_cli, monkeypa
             ]
         },
     )
-    assert (
-        "Cowork: on (managed default)" in runner.invoke(cli.app, ["smart-router", "status"]).output
-    )
     assert cowork.configure_cowork(state.load_state(), [])
+    status = runner.invoke(cli.app, ["smart-router", "status"])
+    assert "Claude Desktop Cowork: installed" in status.output
     shown = {}
 
     def pick(prompt, options, preselected=None):
@@ -2882,20 +2881,27 @@ def test_unified_smart_router_picker_managed_default_cowork(cowork_cli, monkeypa
         return ["cowork"] if keep else []
 
     monkeypatch.setattr(controls, "has_terminal", lambda: True)
+    # The fixture has no Cowork router, and the picker offers only install targets.
+    monkeypatch.setattr(
+        controls, "_install_targets", lambda: frozenset({"claude", "codex", "cowork"})
+    )
     monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", pick)
     result = runner.invoke(cli.app, ["smart-router"])
     assert result.exit_code == 0, result.output
     assert shown["preselected"] == {"cowork"}
-    assert "Unchecking it saves an override" in result.output
     after = state.load_state()
     if keep:
         # Keeping the managed default checked saves no preference.
         assert cowork_routing.ENABLED_STATE_KEY not in after
+        assert cowork_routing.INSTALLED_KEY not in after
+        assert (root / cowork_routing.CONFIG_FILENAME).exists()
     else:
-        assert after[cowork_routing.ENABLED_STATE_KEY] is False
+        # Unchecking uninstalls, which overrides the managed default.
+        assert after[cowork_routing.INSTALLED_KEY] is False
+        assert not cowork_routing.is_enabled(after)
         assert not (root / cowork_routing.CONFIG_FILENAME).exists()
         status = runner.invoke(cli.app, ["smart-router", "status"])
-        assert "Cowork: off (preference)" in status.output
+        assert "Claude Desktop Cowork: not installed" in status.output
 
 
 def test_smart_router_noninteractive_help():
