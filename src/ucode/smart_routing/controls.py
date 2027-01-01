@@ -123,10 +123,21 @@ def configure_cowork(state: dict, action: str) -> None:
     print_success(f"Cowork Smart Routing is {action}. Quit and reopen Claude Desktop.")
 
 
-def _apply(names: list[str], enabled: bool, *, uninstall: bool = False) -> None:
+def _workspace(state: dict) -> tuple:
+    return state.get("workspace"), state.get("workspace_id"), state.get("profile")
+
+
+def _apply(
+    names: list[str], enabled: bool, *, uninstall: bool = False, shown: tuple | None = None
+) -> None:
     # Reuse the Cowork command's workspace-scoped state and plugin lifecycle.
     from ucode.state import load_state
+    from ucode.ui import print_err
 
+    if shown is not None and _workspace(load_state()) != shown:
+        # A picker answer applies only to the workspace it was shown for.
+        print_err("The selected workspace changed while the picker was open. Nothing was saved.")
+        raise typer.Exit(1)
     failed = False
     if "claude" in names:
         from ucode.smart_routing import native_claude
@@ -204,6 +215,7 @@ def change(
     machine: bool = False,
     targets: list[str] | None = None,
     uninstall: bool = False,
+    shown: tuple | None = None,
 ) -> None:
     if machine:
         supported = frozenset({"claude"})
@@ -221,6 +233,7 @@ def change(
     if all_agents:
         names = [name for name in TARGETS if name in supported]
         if not enabled and not machine and not uninstall:
+            # Nothing to turn off is a no-op, not a setup error.
             current = _enabled()
             names = [name for name in names if name in current]
             if "cowork" not in names:
@@ -255,7 +268,10 @@ def change(
                 f"Direct-launch Smart Router is not available for: {', '.join(unavailable)}.{reason}"
             )
     else:
+        from ucode.state import load_state
+
         action = "uninstall Smart Router from" if uninstall else "enable" if enabled else "disable"
+        shown = _workspace(load_state())
         names = _select(f"Select agents to {action}:", supported=supported)
         if names is None:
             return
@@ -272,7 +288,7 @@ def change(
                 f"Managed Smart Router for the CLI and local Desktop Code is {'enabled' if enabled else 'disabled'}. Restart Claude Code (requires 2.1.325+)."
             )
         return
-    _apply(names, enabled, uninstall=uninstall)
+    _apply(names, enabled, uninstall=uninstall, shown=shown)
 
 
 def interactive(*, machine: bool = False, configured_tools: set[str] | None = None) -> None:
@@ -286,6 +302,9 @@ def interactive(*, machine: bool = False, configured_tools: set[str] | None = No
         )
     if not supported:
         return
+    from ucode.state import load_state
+
+    shown = None if machine else _workspace(load_state())
     if machine:
         from ucode.smart_routing import managed_native_claude
 
@@ -306,7 +325,13 @@ def interactive(*, machine: bool = False, configured_tools: set[str] | None = No
     chosen = set(selected) & supported
     for enabled, targets in ((False, sorted(current - chosen)), (True, sorted(chosen - current))):
         if targets:
-            change(enabled=enabled, agents=",".join(targets), all_agents=False, machine=machine)
+            change(
+                enabled=enabled,
+                agents=",".join(targets),
+                all_agents=False,
+                machine=machine,
+                shown=shown,
+            )
 
 
 def status(*, machine: bool = False) -> None:
