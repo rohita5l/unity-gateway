@@ -308,3 +308,24 @@ def test_machine_picker_reads_policy_before_selection(monkeypatch, policy):
     else:
         assert result.exit_code == 0, result.output
         assert picks == [{"claude"} if policy == "active" else set()]
+
+
+def test_configure_checkbox_pins_the_workspace_it_was_shown_for(monkeypatch):
+    from ucode import state as ucode_state
+    from ucode import ui
+
+    ws = {"workspace": "https://a.example.com", "workspace_id": "a", "profile": "a"}
+    monkeypatch.setattr(ucode_state, "load_state", lambda: dict(ws))
+    monkeypatch.setattr(controls, "_install_targets", lambda: {"claude", "codex"})
+    monkeypatch.setattr(controls, "_installed", lambda: set())
+
+    def select(prompt, options, preselected):
+        # Another terminal selects a different workspace while the box is open.
+        ws.update(workspace="https://b.example.com", workspace_id="b", profile="b")
+        return ["install"]
+
+    applied = []
+    monkeypatch.setattr(ui, "prompt_for_multi_selection", select)
+    monkeypatch.setattr(controls, "change", lambda **kw: applied.append(kw))
+    controls.offer_installation({"claude", "codex"})
+    assert applied and applied[0].get("shown") == ("https://a.example.com", "a", "a")
