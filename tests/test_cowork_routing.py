@@ -2693,10 +2693,11 @@ def test_configure_smart_router_controls_cowork(cowork_cli):
 def test_unified_smart_router_picker_aborts_when_the_workspace_changes(
     cowork_cli, monkeypatch, command
 ):
-    from ucode.smart_routing import controls, native_claude
+    from ucode.smart_routing import controls, native_claude, native_codex
 
     runner, root, _ = cowork_cli
     monkeypatch.setattr(controls, "has_terminal", lambda: True)
+    monkeypatch.setattr(native_codex, "available", lambda: True)
     shown = state.load_state()
 
     def switch_workspace(*args, **kwargs):
@@ -2705,7 +2706,7 @@ def test_unified_smart_router_picker_aborts_when_the_workspace_changes(
         other["workspace"] = "https://other.example.com"
         other["workspace_id"] = "other-id"
         state.save_state(other)
-        return ["claude", "cowork"]
+        return ["claude", "codex", "cowork"]
 
     monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", switch_workspace)
     monkeypatch.setattr(
@@ -2715,6 +2716,11 @@ def test_unified_smart_router_picker_aborts_when_the_workspace_changes(
         native_claude,
         "set_enabled",
         lambda *a, **kw: pytest.fail("set Claude in another workspace"),
+    )
+    monkeypatch.setattr(
+        native_codex,
+        "set_enabled",
+        lambda *a, **kw: pytest.fail("set Codex in another workspace"),
     )
     result = runner.invoke(cli.app, command)
     assert result.exit_code == 1, result.output
