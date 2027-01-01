@@ -2602,7 +2602,10 @@ def test_unified_smart_router_controls_cowork(cowork_cli):
     assert not (root / cowork_routing.CONFIG_FILENAME).exists()
 
 
-def test_disable_all_saves_cowork_opt_out_over_a_later_managed_default(cowork_cli, monkeypatch):
+@pytest.mark.parametrize("flags", [["--all"], ["--agents", "cowork"]], ids=["all", "named"])
+def test_disable_all_saves_cowork_opt_out_over_a_later_managed_default(
+    cowork_cli, monkeypatch, flags
+):
     runner, root, _ = cowork_cli
     saved = state.load_state()
     saved.pop(cowork_routing.ENABLED_STATE_KEY)
@@ -2626,7 +2629,7 @@ def test_disable_all_saves_cowork_opt_out_over_a_later_managed_default(cowork_cl
     monkeypatch.setattr(
         cowork, "configure_cowork", lambda *a, **kw: pytest.fail("unexpected refresh")
     )
-    disabled = runner.invoke(cli.app, ["smart-router", "disable", "--all"])
+    disabled = runner.invoke(cli.app, ["smart-router", "disable", *flags])
     assert disabled.exit_code == 0, disabled.output
     assert state.load_state()[cowork_routing.ENABLED_STATE_KEY] is False
     publish(True)
@@ -2742,14 +2745,27 @@ def test_unified_smart_router_disable_all_is_a_noop_without_cowork(cowork_cli, m
         untouched.setattr(cowork, "configure_cowork", lambda *a, **kw: pytest.fail("unexpected"))
         result = runner.invoke(cli.app, ["smart-router", "disable", "--all"])
     assert result.exit_code == 0, result.output
-    assert "already off" in result.output
+    # --all still runs Claude's off path (it keeps an opt-out), but skips Cowork without setup.
     assert "profile" not in result.output
+    after = state.load_state()
+    assert after.pop("claude_native_smart_routing_enabled") is False
+    assert after == before
+    assert not (root / cowork_routing.CONFIG_FILENAME).exists()
+    before = state.load_state()
+    # Naming Cowork, or picking it, is the same no-op when it is already off.
+    named = runner.invoke(cli.app, ["smart-router", "disable", "--agents", "cowork"])
+    assert named.exit_code == 0, named.output
+    assert "already off" in named.output
+    assert "profile" not in named.output
+    from ucode.smart_routing import controls
+
+    monkeypatch.setattr(controls, "has_terminal", lambda: True)
+    monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", lambda *a, **kw: ["cowork"])
+    picked = runner.invoke(cli.app, ["smart-router", "disable"])
+    assert picked.exit_code == 0, picked.output
+    assert "already off" in picked.output
     assert state.load_state() == before
     assert not (root / cowork_routing.CONFIG_FILENAME).exists()
-    # Naming Cowork still asks for setup: only --all treats nothing-to-disable as a no-op.
-    named = runner.invoke(cli.app, ["smart-router", "disable", "--agents", "cowork"])
-    assert named.exit_code == 1, named.output
-    assert "profile" in named.output
 
 
 def test_unified_smart_router_empty_picker_says_nothing_changed(cowork_cli, monkeypatch):
