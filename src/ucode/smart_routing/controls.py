@@ -373,6 +373,12 @@ def offer_installation(configured_tools: set[str], *, machine: bool = False) -> 
             return
         # Checked only when every offered target is installed: Enter installs all of them.
         installed = supported <= _installed()
+    shown = None
+    if not machine:
+        from ucode.state import load_state
+
+        # The answer installs into the workspace the box was shown for, or nowhere.
+        shown = _workspace(load_state())
     # Opt-in: the box starts checked only to refresh an existing install, so accepting the
     # default keeps the current setup. Removal is an explicit CLI action.
     selected = prompt_for_multi_selection(
@@ -388,6 +394,7 @@ def offer_installation(configured_tools: set[str], *, machine: bool = False) -> 
             agents=",".join(sorted(supported)),
             all_agents=False,
             machine=machine,
+            shown=shown,
         )
     except (typer.Exit, typer.BadParameter, OSError, RuntimeError, ValueError) as exc:
         if not isinstance(exc, typer.Exit) or exc.exit_code:

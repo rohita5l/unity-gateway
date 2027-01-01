@@ -2782,6 +2782,41 @@ def test_unified_smart_router_picker_aborts_when_the_workspace_changes(
     assert not (root / cowork_routing.CONFIG_FILENAME).exists()
 
 
+def test_configure_checkbox_installs_nothing_after_a_workspace_switch(
+    cowork_cli, monkeypatch, capsys
+):
+    from ucode.smart_routing import controls, native_claude, native_codex
+
+    monkeypatch.setattr(native_codex, "available", lambda *a, **kw: True)
+    monkeypatch.setattr(controls, "_install_targets", lambda: frozenset({"claude", "codex"}))
+    monkeypatch.setattr(controls, "_installed", lambda: set())
+
+    def switch_workspace(*args, **kwargs):
+        # Another terminal selects a different workspace while the configure box is open.
+        other = state.load_state()
+        other["workspace"] = "https://other.example.com"
+        other["workspace_id"] = "other-id"
+        state.save_state(other)
+        return ["install"]
+
+    monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", switch_workspace)
+    monkeypatch.setattr(
+        native_claude,
+        "set_enabled",
+        lambda *a, **kw: pytest.fail("installed Claude into another workspace"),
+    )
+    monkeypatch.setattr(
+        native_codex,
+        "set_enabled",
+        lambda *a, **kw: pytest.fail("installed Codex into another workspace"),
+    )
+    controls.offer_installation({"claude", "codex"})
+    captured = capsys.readouterr()
+    output = " ".join((captured.out + captured.err).split())
+    assert "workspace changed while the picker was open. Nothing was saved." in output
+    assert "Retry Smart Router with ug configure smart-router" in output
+
+
 def test_unified_smart_router_disable_all_is_a_noop_without_cowork(cowork_cli, monkeypatch):
     runner, _, _ = cowork_cli
     saved = state.load_state()
