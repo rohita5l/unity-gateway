@@ -2729,10 +2729,13 @@ def test_unified_smart_router_disable_all_is_a_noop_without_cowork(cowork_cli, m
         untouched.setattr(cowork, "configure_cowork", lambda *a, **kw: pytest.fail("unexpected"))
         result = runner.invoke(cli.app, ["smart-router", "disable", "--all"])
     assert result.exit_code == 0, result.output
-    assert "already off" in result.output
+    # --all still runs Claude's off path (it keeps an opt-out), but skips Cowork without setup.
     assert "profile" not in result.output
-    assert state.load_state() == before
+    after = state.load_state()
+    assert after.pop("claude_native_smart_routing_enabled") is False
+    assert after == before
     assert not (root / cowork_routing.CONFIG_FILENAME).exists()
+    before = state.load_state()
     # Naming Cowork, or picking it, is the same no-op when it is already off.
     named = runner.invoke(cli.app, ["smart-router", "disable", "--agents", "cowork"])
     assert named.exit_code == 0, named.output
