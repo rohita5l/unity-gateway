@@ -197,6 +197,12 @@ def change(
         )
         if names is None:
             return
+        if not names:
+            typer.echo("No agents selected. Nothing changed.")
+            return
+    if not names:
+        typer.echo("Smart Router is already off. Nothing changed.")
+        return
     if machine:
         if "claude" in names:
             from ucode.smart_routing import managed_native_claude
