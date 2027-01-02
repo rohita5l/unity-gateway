@@ -1570,7 +1570,7 @@ pick integrations for that action. Pass names
 separated by spaces or commas, use `--agents` with a comma-separated list,
 or use `--all` for all supported targets in the selected scope.
 These prompts need an interactive terminal; in scripts, use explicit targets or `--all`.
-Bare `ug smart-router` prints help when standard input or output is not a terminal.
+Bare `ug smart-router` prints help and exits 2 when standard input or output is not a terminal.
 
 `claude` and `claude-desktop` change one shared preference. The CLI and
 [local Desktop Code sessions](https://code.claude.com/docs/en/desktop#shared-configuration)
