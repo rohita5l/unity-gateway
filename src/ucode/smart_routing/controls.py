@@ -247,10 +247,13 @@ def _save_cowork_opt_out(shown: tuple | None = None) -> None:
     """Pin Cowork off when it is off only by default, so a later managed default can't turn it on."""
     from ucode.agents.desktop import cowork_routing
     from ucode.state import load_state, save_state
+    from ucode.ui import print_err
 
     state = load_state()
+    # A picker answer applies only to the workspace it was shown for.
     if shown is not None and _workspace(state) != shown:
-        return  # A picker answer applies only to the workspace it was shown for.
+        print_err("The selected workspace changed while the picker was open. Nothing was saved.")
+        raise typer.Exit(1)
     if isinstance(state.get(cowork_routing.ENABLED_STATE_KEY), bool):
         return
     if not state.get("workspace") or not state.get("profile"):
