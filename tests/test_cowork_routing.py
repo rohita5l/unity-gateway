@@ -1899,6 +1899,8 @@ def cowork_cli(configured, tmp_path, monkeypatch):
     monkeypatch.setattr(cowork, "discover_cowork_root", lambda: account)
     monkeypatch.setattr(cowork, "_install_plugin", lambda *args: None)
     monkeypatch.setattr(cli, "load_managed_mcp_servers", lambda *args: [])
+    # smart_routing.controls imports the function from ucode.mcp at call time.
+    monkeypatch.setattr("ucode.mcp.managed_mcp_servers", lambda *args: [])
     monkeypatch.setattr(cowork, "_workspace_skill_records", lambda *args: [])
     saved = state.load_state()
     saved[cowork_routing.ENABLED_STATE_KEY] = False
@@ -2663,7 +2665,9 @@ def test_picker_disable_saves_no_cowork_opt_out_when_the_workspace_changes(cowor
 
     monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", switch_workspace)
     monkeypatch.setattr(cowork, "configure_cowork", lambda *a, **kw: pytest.fail("unexpected"))
-    runner.invoke(cli.app, ["smart-router", "disable"])
+    result = runner.invoke(cli.app, ["smart-router", "disable"])
+    assert result.exit_code == 1, result.output
+    assert "The selected workspace changed while the picker was open" in result.output
     after = state.load_state()
     assert after["workspace"].startswith("https://other.example.com")
     assert cowork_routing.ENABLED_STATE_KEY not in after
