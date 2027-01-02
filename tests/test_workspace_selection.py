@@ -277,7 +277,7 @@ class TestHelperArgv:
         assert native_claude._workspace_matches(state, env) is matches
 
     def test_native_claude_hook_pins_state_workspace_before_auth(self, monkeypatch):
-        # The hook runs from bare `claude`, so its argv has no --workspace-id: it pins state's id.
+        # Called without --host or a workspace id, route() pins state's workspace id before auth.
         from ucode.smart_routing import native_claude, prompt_route
 
         state = {"workspace": SHARED, "workspace_id": "123", native_claude.ENABLED_KEY: True}
