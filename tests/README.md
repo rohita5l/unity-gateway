@@ -2,8 +2,10 @@
 
 `test_native_claude_smart_router.py` checks direct Claude's generic-spawn routing
 hook, workspace/provider and model-policy gates, opt-out and permission preservation,
-catalog discovery including custom and non-Claude models, local file ownership, and cleanup
-using synthetic routing decisions. It does not verify Claude's native application of the rewritten agent.
+catalog discovery including custom and non-Claude models, local file ownership, skill installation, session isolation and cleanup
+using synthetic routing decisions. In the native Claude CI job, `native_claude/test_mod.py`
+replays a synthetic hook response in the pinned Claude client and checks the actual child
+model and completed result against a local Messages fixture.
 
 `test_compact_codex_hook.py` exercises the opt-in compact Codex prompt hook, its byte
 budget, owner contract, routing instructions, v3 capabilities and unchanged other revisions.

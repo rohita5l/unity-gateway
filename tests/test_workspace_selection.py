@@ -235,6 +235,24 @@ class TestHttpChokepoints:
 
 
 class TestHelperArgv:
+    def test_direct_claude_hook_checks_selected_workspace_before_routing(
+        self, selected, monkeypatch
+    ):
+        from ucode.smart_routing import native_claude
+
+        observed = []
+
+        def capture(payload, *, host, workspace_id):
+            observed.append((host, workspace_id, workspace_headers(host)))
+
+        monkeypatch.setattr(workspace_mod, "_pinned", False)
+        monkeypatch.setattr(native_claude, "route", capture)
+        args = [native_claude.HOOK_COMMAND, "--host", SHARED, *workspace_id_args(SHARED)]
+        activate(None, None)
+        result = CliRunner().invoke(cli.app, args, input="{}")
+        assert result.exit_code == 0, result.output
+        assert observed == [(SHARED, WSID, SELECTOR)]
+
     @staticmethod
     def _direct_claude_env(headers: str | None) -> dict[str, str]:
         env = {"ANTHROPIC_BASE_URL": db_mod.build_tool_base_url("claude", SHARED)}
@@ -259,7 +277,7 @@ class TestHelperArgv:
         assert native_claude._workspace_matches(state, env) is matches
 
     def test_native_claude_hook_pins_state_workspace_before_auth(self, monkeypatch):
-        # The hook runs from bare `claude`, so its argv has no --workspace-id: it pins state's id.
+        # Called without --host or a workspace id, route() pins state's workspace id before auth.
         from ucode.smart_routing import native_claude, prompt_route
 
         state = {"workspace": SHARED, "workspace_id": "123", native_claude.ENABLED_KEY: True}
@@ -269,6 +287,8 @@ class TestHelperArgv:
         monkeypatch.setattr(native_claude, "_models", lambda _state: ["system.ai.example"])
         monkeypatch.setattr(native_claude, "_allowed_models", lambda models: models)
         monkeypatch.setattr(native_claude, "_agent_path", lambda _model: Path(__file__))
+        monkeypatch.setattr(native_claude, "_session_disabled", lambda *_args: False)
+        monkeypatch.setattr(native_claude, "supports_direct_routing", lambda _payload: True)
         monkeypatch.setattr(native_claude, "pin", lambda *args: order.append(("pin", *args)))
         monkeypatch.setattr(
             prompt_route,
