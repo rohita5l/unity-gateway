@@ -1,5 +1,9 @@
 # Integration tests
 
+Direct Claude Smart Router has synthetic component coverage in
+`../test_native_claude_smart_router.py`. Native end-to-end validation of the generated
+agent, hook rewrite and real gateway decision is still required.
+
 The macOS and Windows Codex Desktop jobs include a routing-enabled configure journey. Each must
 complete a real child task, correlate the child's model with the router decision, and confirm the
 parent completed on its configured model. Component and CLI-hook tests cover disabled routing,

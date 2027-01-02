@@ -13,7 +13,7 @@ TARGETS = {
     "claude-desktop": "Claude Desktop Code",
     "codex-desktop": "Codex Desktop",
 }
-SUPPORTED = frozenset({"cowork"})
+SUPPORTED = frozenset({"claude", "cowork"})
 
 
 def _cowork_source() -> str:
@@ -28,9 +28,14 @@ def _cowork_source() -> str:
 
 def _enabled() -> set[str]:
     from ucode.agents.desktop import cowork_routing
+    from ucode.smart_routing.native_claude import ENABLED_KEY, _other_workspace
     from ucode.state import load_state
 
-    return {"cowork"} if cowork_routing.is_enabled(load_state()) else set()
+    state = load_state()
+    result = {"cowork"} if cowork_routing.is_enabled(state) else set()
+    if state.get(ENABLED_KEY) is True and not _other_workspace(state):
+        result.add("claude")
+    return result
 
 
 def has_terminal() -> bool:
@@ -91,15 +96,31 @@ def _apply(names: list[str], enabled: bool, *, shown: tuple | None = None) -> No
     from ucode.state import load_state
     from ucode.ui import print_err
 
-    if "cowork" in names:
-        state = load_state()
+    if shown is not None and _workspace(load_state()) != shown:
         # A picker answer applies only to the workspace it was shown for.
-        if shown is not None and _workspace(state) != shown:
-            print_err(
-                "The selected workspace changed while the picker was open. Nothing was saved."
+        print_err("The selected workspace changed while the picker was open. Nothing was saved.")
+        raise typer.Exit(1)
+    failed = False
+    if "claude" in names:
+        from ucode.smart_routing import native_claude
+
+        try:
+            native_claude.set_enabled(enabled)
+        except (OSError, RuntimeError, ValueError) as exc:
+            typer.echo(f"Claude Code: {exc}", err=True)
+            failed = True
+        else:
+            typer.echo(
+                f"Claude Code Smart Router preference is {'on' if enabled else 'off'}. Restart Claude."
             )
-            raise typer.Exit(1)
-        configure_cowork(state, "on" if enabled else "off")
+    if "cowork" in names:
+        try:
+            configure_cowork(load_state(), "on" if enabled else "off")
+        except typer.Exit as exc:
+            if exc.exit_code:
+                failed = True
+    if failed:
+        raise typer.Exit(1)
 
 
 def _save_cowork_opt_out(shown: tuple | None = None) -> bool:

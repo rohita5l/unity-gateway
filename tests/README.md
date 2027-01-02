@@ -1,5 +1,10 @@
 # Test suites and user journeys
 
+`test_native_claude_smart_router.py` checks direct Claude's generic-spawn routing
+hook, workspace/provider and model-policy gates, opt-out and permission preservation,
+catalog discovery including custom and non-Claude models, local file ownership, and cleanup
+using synthetic routing decisions. It does not verify Claude's native application of the rewritten agent.
+
 `test_compact_codex_hook.py` exercises the opt-in compact Codex prompt hook, its byte
 budget, owner contract, routing instructions, v3 capabilities and unchanged other revisions.
 It runs the registered hook command and checks Codex's byte-to-token spill threshold, including
