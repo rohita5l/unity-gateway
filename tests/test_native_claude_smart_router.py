@@ -71,7 +71,10 @@ def test_enable_disable_preserves_foreign_hooks_and_creates_agents(native):
     assert not path.exists()
 
 
-def test_direct_hook_routes_generic_spawn_and_preserves_permission_review(native, monkeypatch):
+@pytest.mark.parametrize("tool_name", ["Agent", "Task"])
+def test_direct_hook_routes_generic_spawn_and_preserves_permission_review(
+    native, monkeypatch, tool_name
+):
     saved, _ = native
     native_claude.set_enabled(True)
     monkeypatch.setattr(
@@ -93,7 +96,7 @@ def test_direct_hook_routes_generic_spawn_and_preserves_permission_review(native
 
     monkeypatch.setattr(v2, "route_claude_subagent", route)
     payload = {
-        "tool_name": "Agent",
+        "tool_name": tool_name,
         "tool_input": {"subagent_type": "general-purpose", "prompt": "do the work"},
     }
     environment = {"ANTHROPIC_BASE_URL": f"{WORKSPACE}/ai-gateway/anthropic"}
@@ -121,11 +124,16 @@ def test_direct_hook_routes_generic_spawn_and_preserves_permission_review(native
         return reply.output.strip()
 
     assert json.loads(invoke()) == result
-    monkeypatch.setattr(v2, "route_claude_subagent", lambda *a, **kw: None)
+    declined = []
+    monkeypatch.setattr(v2, "route_claude_subagent", lambda *a, **kw: declined.append(kw))
     assert not invoke()
+    # The router ran and declined; an earlier crash would leave `declined` empty.
+    assert len(declined) == 1
     native_claude.set_enabled(False)
+    calls.clear()
     monkeypatch.setattr(v2, "route_claude_subagent", route)
     assert not invoke()
+    assert not calls
 
 
 @pytest.mark.parametrize(
@@ -321,8 +329,16 @@ def test_enable_refuses_hook_lockdown_without_writing(native, key):
     assert native_claude.HOOK_COMMAND not in settings.read_text()
 
 
-@pytest.mark.parametrize("model", ["catalog.schema.my-custom-model", "system.ai.gpt-5-6"])
-def test_full_catalog_routes_exact_nonfamily_model(native, monkeypatch, model):
+@pytest.mark.parametrize(
+    ("model", "written"),
+    [
+        ("catalog.schema.my-custom-model", "catalog.schema.my-custom-model"),
+        # GPT agents keep Claude Code's [1m] hint, as on the plugin path.
+        ("system.ai.gpt-5-6", "system.ai.gpt-5-6[1m]"),
+        ("databricks-gpt-5", "databricks-gpt-5[1m]"),
+    ],
+)
+def test_full_catalog_routes_exact_nonfamily_model(native, monkeypatch, model, written):
     saved, _ = native
     saved["claude_models"]["extra"] = model
     native_claude.set_enabled(True)
@@ -347,7 +363,7 @@ def test_full_catalog_routes_exact_nonfamily_model(native, monkeypatch, model):
     assert model in captured
     slug = result["hookSpecificOutput"]["updatedInput"]["subagent_type"]
     assert slug == native_claude._agent_path(model).stem
-    assert f"model: {json.dumps(model)}" in native_claude._agent_path(model).read_text()
+    assert f"model: {json.dumps(written)}\n" in native_claude._agent_path(model).read_text()
 
 
 def test_enable_discovers_full_gateway_catalog(monkeypatch):
@@ -420,10 +436,9 @@ def test_enable_all_turns_on_supported_targets_and_names_the_rest(native, monkey
     monkeypatch.setattr(controls, "configure_cowork", lambda state, action: calls.append(action))
     result = CliRunner().invoke(cli.app, ["smart-router", "enable", "--all"])
     assert result.exit_code == 0, result.output
-    assert (
-        "Not yet supported for direct launches: codex, claude-desktop, codex-desktop."
-        in result.output
-    )
+    assert "Not yet supported for direct launches" in result.output
+    for name in ("codex", "claude-desktop", "codex-desktop"):
+        assert name in result.output
     assert saved[native_claude.ENABLED_KEY]
     assert native_claude.HOOK_COMMAND in settings.read_text()
     assert calls == ["on"]

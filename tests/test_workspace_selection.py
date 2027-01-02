@@ -235,6 +235,52 @@ class TestHttpChokepoints:
 
 
 class TestHelperArgv:
+    @staticmethod
+    def _direct_claude_env(headers: str | None) -> dict[str, str]:
+        env = {"ANTHROPIC_BASE_URL": db_mod.build_tool_base_url("claude", SHARED)}
+        if headers is not None:
+            env["ANTHROPIC_CUSTOM_HEADERS"] = headers
+        return env
+
+    @pytest.mark.parametrize(
+        ("headers", "matches"),
+        [
+            ("X-Databricks-Org-Id: 123\nX-Databricks-Workspace-Id: 123", True),
+            (None, False),
+            ("X-Databricks-Org-Id: 456\nX-Databricks-Workspace-Id: 456", False),
+        ],
+        ids=["same-id", "no-selector", "other-id"],
+    )
+    def test_native_claude_hook_matches_only_the_state_workspace(self, headers, matches):
+        from ucode.smart_routing import native_claude
+
+        state = {"workspace": SHARED, "workspace_id": "123"}
+        env = self._direct_claude_env(headers)
+        assert native_claude._workspace_matches(state, env) is matches
+
+    def test_native_claude_hook_pins_state_workspace_before_auth(self, monkeypatch):
+        # The hook runs from bare `claude`, so its argv has no --workspace-id: it pins state's id.
+        from ucode.smart_routing import native_claude, prompt_route
+
+        state = {"workspace": SHARED, "workspace_id": "123", native_claude.ENABLED_KEY: True}
+        order = []
+        monkeypatch.setattr(native_claude, "load_state", lambda: dict(state))
+        monkeypatch.setattr(native_claude, "_other_workspace", lambda _state: False)
+        monkeypatch.setattr(native_claude, "_models", lambda _state: ["system.ai.example"])
+        monkeypatch.setattr(native_claude, "_allowed_models", lambda models: models)
+        monkeypatch.setattr(native_claude, "_agent_path", lambda _model: Path(__file__))
+        monkeypatch.setattr(native_claude, "pin", lambda *args: order.append(("pin", *args)))
+        monkeypatch.setattr(
+            prompt_route,
+            "router_hook_token",
+            lambda workspace, *_a, **_kw: order.append(("auth", workspace)),
+        )
+        payload = {"tool_name": "Agent", "tool_input": {"prompt": "do the work"}}
+        env = self._direct_claude_env("X-Databricks-Org-Id: 123\nX-Databricks-Workspace-Id: 123")
+
+        assert native_claude.route(payload, env) is None
+        assert order == [("pin", SHARED, "123"), ("auth", SHARED)]
+
     def test_bookmark_sdk_requests_keep_the_workspace_selector(self):
         from databricks.sdk.core import ApiClient
         from databricks.sdk.mixins.workspace import WorkspaceExt
