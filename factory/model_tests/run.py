@@ -11,11 +11,15 @@ import argparse
 import base64
 import concurrent.futures
 import datetime
+import functools
 import http.client
 import importlib
+import importlib.util
 import json
 import os
+import random
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -23,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 SPECS = HERE / "harnesses"
 HARNESSES = tuple(sorted(path.stem for path in SPECS.glob("*.json")))
 DATABRICKS = "databricks"
+LOCATION = "location"
 TARGETS = ("prod", "staging")
 # The secrets that hold each target's workspace URL and token.
 # A staging run logs in as a service principal with OAuth client credentials. Its tokens last an
@@ -43,6 +49,11 @@ TARGETS = ("prod", "staging")
 STAGING_CREDENTIALS = ("STAGING_TEST_WORKSPACE", "DATABRICKS_CLIENT_ID", "DATABRICKS_CLIENT_SECRET")
 # The `staging` environment's secret behind each of STAGING_CREDENTIALS.
 STAGING_SECRETS = ("STAGING_TEST_WORKSPACE", "STAGING_CLIENT_ID", "STAGING_CLIENT_SECRET")
+# Workspace, client id and client secret of a providers.json entry's `login`, which is a service
+# principal in the service's own workspace. Its secrets reach this job under these names.
+LOGIN_SUFFIXES = ("WORKSPACE", "CLIENT_ID", "CLIENT_SECRET")
+# What a row's `workspace` says when a login, not the CI workspace, served it. Only Anthropic has one.
+LOGIN_WORKSPACE = "Anthropic MPS workspace"
 TOKEN_REFRESH_SECONDS = 40 * 60
 MIN_HEADER_VALUE_LENGTH = 8
 # The agents whose `ug` command takes `--provider` for a listed provider.
@@ -50,6 +61,11 @@ PROVIDER_HARNESSES = tuple(
     name
     for name in HARNESSES
     if "provider_api" in json.loads((SPECS / f"{name}.json").read_text(encoding="utf-8"))
+)
+LOCATION_HARNESSES = tuple(
+    name
+    for name in HARNESSES
+    if json.loads((SPECS / f"{name}.json").read_text(encoding="utf-8")).get("model_location")
 )
 # Our provider names that ug spells differently.
 UG_PROVIDER_TYPES = {"bedrock_runtime": "amazon_bedrock"}
@@ -62,7 +78,7 @@ APIS = {
 }
 # Harnesses whose files together have an example request for every API.
 EXAMPLES = ("copilot", "antigravity")
-CHECKS = ("prompt", "tool_call", "right_model", "multi_turn", "streaming")
+CHECKS = ("prompt", "tool_call", "right_model", "multi_turn", "streaming", "image_tool_result")
 # Opt-in, and run instead of the other checks. Google's safety filter blocks the prompt for some
 # Gemini models; a turn that ends on that block must end with a clear error, not a silent stop.
 BLOCKED_CHECK = "blocked_prompt"
@@ -78,6 +94,40 @@ SAFETY_BLOCK = re.compile(
 )
 QUESTION = "What is the capital of Australia? Reply with the city name."
 TASK = "Read `input.txt`, fix the bug in `calc.py`, run the test."
+# For agents ug can add an MCP server to, tool_call also sends tools of our own, with schema shapes
+# gateways have refused: one with no arguments, and an optional argument that may be null.
+TOOL_SERVER = HERE / "tool_server.py"
+TOOL_TASK = (
+    f"{TASK} Then call the `get_word` tool, which takes no arguments, and pass the word it returns "
+    "to the `record_result` tool as `word`, with `note` set to null."
+)
+TOOLS_UNUSED = "The agent fixed calc.py but made no valid get_word and record_result calls."
+# `multi_turn` walks a chain of clues the test server hands out one call at a time. Each clue is
+# known only from the last call's result, so the agent sends a request per hop and one more for
+# the answer. The judge sees the server's log and the final text, not each request's history.
+MULTI_TURN = "multi_turn"
+CLUE_HOPS = 3
+MULTI_TURN_TASK = (
+    "Call the `next_clue` tool with the clue `{clue}`. It returns either the next clue or the "
+    "token. Call `next_clue` again with each clue it returns, one call at a time, until it returns "
+    "the token. Then reply with only the token."
+)
+# `streaming` asks for an answer long enough to arrive in many pieces. The final message must hold
+# every number in order, and the stop reason the harness reports, if it reports one, must be a
+# normal end, so a cut-off or misread end of stream fails.
+STREAMING = "streaming"
+STREAM_COUNT = 300
+STREAMING_TASK = (
+    f"Reply with the whole numbers from 1 to {STREAM_COUNT} in order, separated by single spaces, "
+    "and nothing else. Don't use any tools."
+)
+# `image_tool_result` has the agent read an image that a tool returns, so the code is only in the
+# picture, not in the tool's text. The final message must give the code.
+IMAGE_CHECK = "image_tool_result"
+IMAGE_TASK = (
+    "Call the `get_image` tool, which takes no arguments. It returns an image showing a 4-digit "
+    "code. Reply with only that code."
+)
 # The opt-in `deferred_tool` check: an agent that loads some tools only on request, through tool
 # search, must find one and use it. Claude Code defers NotebookEdit.
 DEFERRED_TOOL = "deferred_tool"
@@ -238,15 +288,56 @@ class External:
     model: str
     api: str  # The API the provider serves it on; the agent may use another.
     on_request: bool = False  # Costs more, so a run tests it only when it's named.
+    # The prefix of the secrets that log in to the service's own workspace, if it has one.
+    login: str = ""
 
 
 EXTERNAL_MODELS = [
-    External(entry["provider"], entry["service"], model, api, model in entry.get("on_request", ()))
+    External(
+        entry["provider"],
+        entry["service"],
+        model,
+        api,
+        model in entry.get("on_request", ()),
+        entry.get("login", ""),
+    )
     for entry in json.loads((HERE / "providers.json").read_text(encoding="utf-8"))
     for api, models in entry["models"].items()
     for model in models
 ]
 PROVIDERS = tuple(dict.fromkeys(one.provider for one in EXTERNAL_MODELS))
+
+
+@dataclass(frozen=True)
+class Located:
+    """A custom model service in a Unity Catalog schema, serving one system.ai model."""
+
+    schema: str
+    service: str
+    model: str  # The system.ai model it serves, without the prefix.
+
+
+LOCATED_MODELS = [
+    Located(entry["schema"], f"{entry['schema']}.{name}", model)
+    for entry in json.loads((HERE / "locations.json").read_text(encoding="utf-8"))
+    for name, model in entry["services"].items()
+]
+# Models whose documentation says they take no image input, each citing it as its source: a
+# system.ai name, or an external provider with its exact model ID. A failed run alone doesn't put a
+# model here: a gateway can drop an image a model would read. A route that refuses an image in a
+# tool result outright is listed too, with its own `reason` in place of the usual one.
+NO_IMAGE_ENTRIES = json.loads((HERE / "image_input.json").read_text(encoding="utf-8"))[
+    "no_image_input"
+]
+NO_IMAGE_INPUT: frozenset[tuple[str | None, str]] = frozenset(
+    (entry.get("provider"), entry["model"]) for entry in NO_IMAGE_ENTRIES
+)
+NO_IMAGE_REASONS: dict[tuple[str | None, str], str] = {
+    (entry.get("provider"), entry["model"]): entry["reason"]
+    for entry in NO_IMAGE_ENTRIES
+    if "reason" in entry
+}
+NO_IMAGE_REASON = f"{IMAGE_CHECK}: not tested, the model takes no image input."
 
 
 @dataclass
@@ -329,15 +420,19 @@ def unlisted_provider_names(gateway: Gateway) -> set[str]:
     raise SetupError("Couldn't list all of the workspace's provider services.")
 
 
-def discover(workspace: str, token: str) -> Discovery:
-    """Find the models to test. Only names in the public docs may appear in logs and results."""
+def discover(workspace: str, token: str, need_models: bool = True) -> Discovery:
+    """Find the models to test. Only names in the public docs may appear in logs and results.
+
+    A login's own workspace (``need_models`` false) is read only for the names to hide: its
+    models are the listed ones, not the system.ai ones.
+    """
     public = public_names(fetch_docs())
     if len(public) < MINIMUM_PUBLIC_NAMES:
         raise SetupError("The public model docs changed format: too few model names found.")
     live = list_live_models(workspace, token)
     chat = [name for name, api_types in live if CHAT_API_TYPES.intersection(api_types)]
     models = sorted(name for name in chat if name in public)
-    if not models:
+    if not models and need_models:
         raise SetupError("No live chat model is in the public model docs.")
     return Discovery(
         models=models,
@@ -390,8 +485,16 @@ def select_models(requested: str, models: list[str]) -> list[str]:
 
 
 def select_external(provider: str, requested: str) -> list[External]:
-    """The listed models of one provider, or of all for `external`, narrowed to any named ones."""
-    listed = [one for one in EXTERNAL_MODELS if provider in ("external", one.provider)]
+    """The listed models of one provider, or of all for `external`, narrowed to any named ones.
+
+    `external` leaves out the services with a login of their own: they're in another workspace, so
+    a run never mixes two, and their models run only when their provider is named.
+    """
+    listed = [
+        one
+        for one in EXTERNAL_MODELS
+        if one.provider == provider or (provider == "external" and not one.login)
+    ]
     if requested.strip() == "all":
         return listed
     if requested.strip() in ("", "families"):
@@ -404,6 +507,70 @@ def select_external(provider: str, requested: str) -> list[External]:
             "nothing was run."
         )
     return [one for one in listed if one.model in names]
+
+
+def select_located(requested: str) -> list[Located]:
+    """The services in locations.json, narrowed to any named by full name or system.ai model."""
+    if requested.strip() in ("", "all", "families"):
+        return list(LOCATED_MODELS)
+    names = {name.strip().removeprefix("system.ai.") for name in requested.split(",")} - {""}
+    picked = [one for one in LOCATED_MODELS if {one.service, one.model} & names]
+    refused = len(names - {name for one in picked for name in (one.service, one.model)})
+    if not names:
+        raise SetupError(f"No model names in {requested!r}; nothing was run.")
+    if refused:
+        raise SetupError(f"{refused} requested model(s) aren't in locations.json; nothing was run.")
+    return picked
+
+
+def located_route_error(one: Located, workspace: str, token: str) -> str:
+    """Why ``one``'s service may serve another model than its listed one, or an empty string.
+
+    Its row is credited to the listed model, so a split, fallback or changed destination would
+    credit that model with another's result."""
+    from ucode.databricks import (
+        _model_service_fallback_destinations,
+        _model_service_primary_destinations,
+        get_model_service,
+    )
+
+    with open(os.devnull, "w") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
+        service, _ = get_model_service(one.service, workspace, token)
+    if service is None:
+        return f"Couldn't read the model service {one.service}."
+    config = service.get("config")
+    routing = config.get("routing") if isinstance(config, dict) else None
+    destinations = routing.get("destinations") if isinstance(routing, dict) else None
+    live = [
+        destination
+        for destination in (destinations if isinstance(destinations, list) else [])
+        if not (
+            isinstance(destination, dict)
+            and (destination.get("is_deleted") or destination.get("traffic_percentage") == 0)
+        )
+    ]
+    only = live[0] if len(live) == 1 and isinstance(live[0], dict) else {}
+    served = (only.get("pay_per_token_config") or {}).get("model")
+    # ug's own reading of the fallbacks, so a kind it skips can't stop the run.
+    fallbacks = _model_service_fallback_destinations(service)
+    if fallbacks:
+        fallbacks = [
+            one for one in fallbacks if not (isinstance(one, dict) and one.get("is_deleted"))
+        ]
+    if (
+        fallbacks != []
+        or not only
+        # ug reads a deleted destination's place in the list too, so both readings must agree.
+        or _model_service_primary_destinations(service) != [only]
+        or only.get("traffic_percentage") not in (None, 100)
+        or str(served).removeprefix("models/")
+        not in (f"system.ai.{one.model}", f"system.ai.databricks-{one.model}")
+    ):
+        return (
+            f"The model service {one.service} must send all its traffic to system.ai.{one.model} "
+            "alone; fix it or locations.json."
+        )
+    return ""
 
 
 def any_spelling(name: str) -> str:
@@ -522,19 +689,26 @@ def event_text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+def json_events(output: str) -> list[dict]:
+    """The JSON objects among an agent's output lines, in order."""
+    events = []
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
 def read_events(output: str, rules: list[dict]) -> list[str]:
     """The text each rule selects from an agent's JSON lines, in order.
 
     A rule is `{"where": {path: value, ...}, "text": path}`; see README.md.
     """
     texts = []
-    for line in output.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
+    for event in json_events(output):
         for rule in rules:
             if all(event_value(event, path) == want for path, want in rule["where"].items()):
                 texts.append(event_text(event_value(event, rule["text"])))
@@ -624,8 +798,16 @@ def blocked_kind(code: int, output: str, stderr: str, spec: dict) -> str:
     return NOT_BLOCKED if messages and messages[-1].strip() else "silent stop"
 
 
+def login_secrets(prefix: str) -> tuple[str, ...]:
+    """The secret names of a login: its workspace, client id and client secret."""
+    return tuple(f"{prefix}_{suffix}" for suffix in LOGIN_SUFFIXES)
+
+
 class Gateway:
-    """The CI workspace. Agents read its token from a file, so their environment never holds it."""
+    """A test workspace. Agents read its token from a file, so their environment never holds it.
+
+    It is the CI workspace, the staging one, or the workspace of a login (see ``login_secrets``).
+    """
 
     def __init__(
         self,
@@ -633,25 +815,33 @@ class Gateway:
         token_file: Path,
         target: str = "prod",
         headers: dict[str, str] | None = None,
+        login: str = "",
     ) -> None:
         self.client: tuple[str, str] | None = None
-        if target == "staging":
-            workspace, client_id, client_secret = (
-                environ.get(name, "").strip() for name in STAGING_CREDENTIALS
-            )
+        if login or target == "staging":
+            # A login's secrets are named as the workflow passes them, so they are its env names.
+            names = login_secrets(login) if login else STAGING_CREDENTIALS
+            workspace, client_id, client_secret = (environ.get(name, "").strip() for name in names)
             if not (workspace and client_id and client_secret):
                 # Whether each one arrived, never its value, tells a missing secret from one the
                 # workflow didn't pass on.
                 arrived = ", ".join(
                     f"{secret}={str(bool(value)).lower()}"
                     for secret, value in zip(
-                        STAGING_SECRETS, (workspace, client_id, client_secret), strict=True
+                        names if login else STAGING_SECRETS,
+                        (workspace, client_id, client_secret),
+                        strict=True,
                     )
                 )
-                raise SetupError(
-                    "Set the `staging` environment's STAGING_TEST_WORKSPACE, STAGING_CLIENT_ID and "
-                    f"STAGING_CLIENT_SECRET secrets, and run from a protected branch. Set: {arrived}."
-                )
+                if login:
+                    # Its workflow sets the workspace and client id and passes the secret.
+                    setup = f"Pass {names[0]}, {names[1]} and {names[2]} to the run."
+                else:
+                    setup = (
+                        "Set the `staging` environment's STAGING_TEST_WORKSPACE, STAGING_CLIENT_ID "
+                        "and STAGING_CLIENT_SECRET secrets, and run from a protected branch."
+                    )
+                raise SetupError(f"{setup} Set: {arrived}.")
             self.client = (client_id, client_secret)
         else:
             workspace = environ.get("UCODE_TEST_WORKSPACE", "").strip()
@@ -787,10 +977,60 @@ def run_command(
     return code, texts[0], texts[1]
 
 
-def answered(output: str, rules: list[dict]) -> bool:
-    """Whether the agent's final message, not an earlier one or an error, names the city."""
+def answered(output: str, rules: list[dict], answer: str = "canberra") -> bool:
+    """Whether the agent's final message, not an earlier one or an error, gives the answer."""
     messages = read_events(output, rules)
-    return bool(messages) and "canberra" in messages[-1].lower()
+    return bool(messages) and answer.lower() in messages[-1].lower()
+
+
+def code_candidates(output: str, rules: list[dict], digits: int) -> list[str]:
+    """The numbers in the final message as long as the code: what the agent offers as the code.
+    A number said twice is one answer."""
+    messages = read_events(output, rules)
+    said = re.findall(r"[0-9]+", messages[-1].strip() if messages else "")
+    return list(dict.fromkeys(number for number in said if len(number) == digits))
+
+
+def code_read(output: str, rules: list[dict], code: str) -> str | None:
+    """The code the final message gives, if it gives just one: exact, or with one digit misread.
+
+    A model that did get the image can misread a digit; one made-up code is that close 0.4% of the
+    time per try. Several candidates would each get that chance, so a list of guesses reads as none.
+    """
+    candidates = code_candidates(output, rules, len(code))
+    if len(candidates) != 1:
+        return None
+    [read] = candidates
+    return read if sum(a != b for a, b in zip(read, code, strict=True)) <= 1 else None
+
+
+def counted_to(output: str, rules: list[dict]) -> int:
+    """The longest run 1, 2, 3, ... in the final message, so a preamble doesn't count against it."""
+    messages = read_events(output, rules)
+    best = run = 0
+    for number in map(int, re.findall(r"\d+", messages[-1] if messages else "")):
+        run = run + 1 if number == run + 1 else int(number == 1)
+        best = max(best, run)
+    return best
+
+
+def stop_reason(output: str, spec: dict) -> str | None:
+    """The stop reason the harness reported last, by its `stop` rule; None if it reported none."""
+    rule = spec.get("stop")
+    reasons = [
+        event_value(event, rule["reason"])
+        for event in json_events(output)
+        if rule and all(event_value(event, path) == want for path, want in rule["where"].items())
+    ]
+    reasons = [reason for reason in reasons if isinstance(reason, str)]
+    return reasons[-1] if reasons else None
+
+
+def normal_stop(output: str, spec: dict) -> bool:
+    """Whether the turn ended normally by the harness's `stop` rule. Only a harness without a rule
+    passes without a reason: with one, a missing terminal event is a lost end, not a normal one."""
+    rule = spec.get("stop")
+    return not rule or stop_reason(output, spec) in rule["normal"]
 
 
 def fixed(work: Path) -> bool:
@@ -863,6 +1103,9 @@ def managed_models(workspace: str, token: str, harness: str) -> list[str] | None
 
 
 class Runner:
+    # The public names of the model services a location run tests, longest first.
+    located_services: tuple[str, ...] = ()
+
     def __init__(
         self,
         harness: str,
@@ -874,8 +1117,12 @@ class Runner:
         external: bool = False,
         blocked_prompt: bool = False,
         deferred_tool: bool = False,
+        located: Iterable[Located] = (),
     ):
         self.harness = harness
+        self.located_services = tuple(
+            sorted({one.service for one in located}, key=len, reverse=True)
+        )
         self.deferred_tool = deferred_tool
         self.gateway = gateway
         self.base = base
@@ -897,7 +1144,19 @@ class Runner:
         text = hide_headers(text, self.gateway.headers)
         for token in self.gateway.retired:
             text = text.replace(token, "<token>")
-        return remove(text, self.gateway.workspace, self.gateway.token, self.public, self.private)
+        if not self.located_services:
+            return remove(
+                text, self.gateway.workspace, self.gateway.token, self.public, self.private
+            )
+        # A located service's name is public, but has the shape of the UC names scrub removes. Only
+        # a whole name is kept: a longer one that starts with it, as in `name-preview`, isn't it.
+        services = self.located_services
+        names = "|".join(rf"(?<![\w.-]){re.escape(name)}(?![\w/@-]|[.:]\w)" for name in services)
+        text = re.sub(
+            names, lambda match: f"\0{services.index(match[0])}\0", text.replace("\0", "")
+        )
+        text = remove(text, self.gateway.workspace, self.gateway.token, self.public, self.private)
+        return re.sub(r"\0(\d+)\0", lambda match: services[int(match[1])], text)
 
     def environment(self, home: Path, case_id: str, check: str) -> dict[str, str]:
         """Built from scratch so an agent sees neither the job's secrets nor its settings."""
@@ -945,12 +1204,15 @@ class Runner:
                         names.add(self.public_model(name))
         return sorted(names)
 
-    def direct_call(self, model: str) -> tuple[str, str]:
-        """Whether the gateway accepts a small request shaped like the harness's own, and its reply."""
+    def direct_call(self, model: str, service: str = "") -> tuple[str, str]:
+        """Whether the gateway accepts a small request shaped like the harness's own, and its reply.
+
+        A located model is asked through its ``service``, on the API ug picks for that service."""
         direct = self.spec["direct"]
         if "path" not in direct:
-            direct = direct[self.direct_route(model)]
-        name = f"system.ai.{model}"
+            route = self.location_route(service) if service else self.direct_route(model)
+            direct = direct[route]
+        name = service or f"system.ai.{model}"
         body = json.dumps(direct["body"]).replace("{model}", name).replace("{prompt}", QUESTION)
         path = direct["path"].replace("{model}", name)
         status, response = self.gateway.request(path, json.loads(body))
@@ -1140,7 +1402,18 @@ class Runner:
             for one in self._managed_models
         )
 
-    def refused_by_ug(self, model: str, stderr: str) -> bool:
+    def location_route(self, service: str) -> str:
+        """Which `direct` request fits a located service, by ug's rule for model locations."""
+        if self.spec.get("direct_route") == "copilot":
+            from ucode.agents.copilot import WIRE_ANTHROPIC, build_catalog
+
+            catalog, _ = build_catalog(
+                [(service, ())], fallback_wire=WIRE_ANTHROPIC, anthropic_route=[service]
+            )
+            return catalog[0].wire if catalog else WIRE_ANTHROPIC
+        raise SetupError(f"The runner has no direct request for ug {self.harness}'s locations.")
+
+    def refused_by_ug(self, model: str, stderr: str, name: str = "") -> bool:
         """Whether ug itself said it doesn't offer this model, in its exact words.
 
         Any other launch error is judged by the usual rules, so a real bug can't hide here.
@@ -1149,7 +1422,8 @@ class Runner:
         if not text:
             return False
         # ug wraps its messages, so compare them with the line breaks removed.
-        return text.replace("{model}", self.model_argument(model)) in " ".join(stderr.split())
+        offered = text.replace("{model}", name or self.model_argument(model))
+        return offered in " ".join(stderr.split())
 
     def provider_refusal(self, service: str, model: str, stderr: str) -> str:
         """ug's own words if it refused this provider service or model, or an empty string."""
@@ -1166,7 +1440,9 @@ class Runner:
         # The rest lists every model of the service, which may not all be public.
         return found.group(0).split(" Available models:")[0] if found else ""
 
-    def case(self, model: str, external: External | None = None) -> dict:
+    def case(
+        self, model: str, external: External | None = None, located: Located | None = None
+    ) -> dict:
         self.gateway.refresh()
         case_id = f"{self.harness}-{uuid.uuid4().hex}"
         row: dict = {
@@ -1189,6 +1465,9 @@ class Runner:
             "tries": {
                 "prompt": [],
                 "tool_call": [],
+                MULTI_TURN: [],
+                STREAMING: [],
+                IMAGE_CHECK: [],
                 **({DEFERRED_TOOL: []} if self.deferred_tool else {}),
             },
             "reported_models": [],
@@ -1202,6 +1481,15 @@ class Runner:
                 "command": f"ug {self.harness} --provider {external.service} --model {model}",
                 "direct_checks": [],
             }
+        if located:
+            row |= {
+                "model": located.service,
+                "model_location": located.schema,
+                "served_model": f"system.ai.{model}",
+                "command": (
+                    f"ug {self.harness} --model-location {located.schema} --model {located.service}"
+                ),
+            }
         try:
             self._run(model, row, external)
         except StopRun as exc:
@@ -1213,7 +1501,11 @@ class Runner:
         if row["checks"]["prompt"] == "PASS":
             # `right_model` stays unverified here; the reason says so. A later check that fails
             # makes the pair `PARTIAL`; otherwise one that couldn't be tested leaves it `NOT RUN`.
-            later = [row["checks"]["tool_call"]]
+            later = [row["checks"][STREAMING], row["checks"]["tool_call"]]
+            if self.spec.get("tool_server"):
+                later.append(row["checks"][MULTI_TURN])
+                if not takes_no_image(model, external):
+                    later.append(row["checks"][IMAGE_CHECK])
             if self.deferred_tool:
                 later.append(row["checks"][DEFERRED_TOOL])
             if "FAIL" in later:
@@ -1268,7 +1560,8 @@ class Runner:
                     else:
                         direct, reply = "refused", first["error"]
                 else:
-                    direct, reply = self.direct_call(model)
+                    service = row["model"] if row.get("model_location") else ""
+                    direct, reply = self.direct_call(model, service)
                 if direct == "budget":
                     # Some agents hide the gateway's message, so only this request shows the cause.
                     row["checks"]["prompt"] = "NOT RUN"
@@ -1286,7 +1579,21 @@ class Runner:
                     else " The gateway refused a small direct request too."
                 )
             return
-        problems = [self._check("tool_call", TASK, model, row)]
+        task = TOOL_TASK if self.spec.get("tool_server") else TASK
+        problems = [self._check(STREAMING, STREAMING_TASK, model, row)]
+        problems.append(self._check("tool_call", task, model, row))
+        if self.spec.get("tool_server"):
+            problems.append(self._check(MULTI_TURN, MULTI_TURN_TASK, model, row))
+            if takes_no_image(model, external):
+                problems.append(no_image_reason(model, external))
+            else:
+                problems.append(self._check(IMAGE_CHECK, IMAGE_TASK, model, row))
+        else:
+            problems.append(
+                f"tool_call sent no MCP tools: ug can't add an MCP server to {self.harness}."
+            )
+            problems.append(f"{MULTI_TURN}: not tested, it needs the test MCP server.")
+            problems.append(f"{IMAGE_CHECK}: not tested, it needs the test MCP server.")
         if self.deferred_tool:
             problems.append(self._check(DEFERRED_TOOL, DEFERRED_TASK, model, row))
         unverified = "right_model is unverified: CI has no gateway usage records."
@@ -1322,7 +1629,7 @@ class Runner:
             row["seconds"][check] = round(row["seconds"].get(check, 0) + attempt["seconds"], 1)
             if attempt["outcome"] == "pass":
                 row["checks"][check] = "PASS"
-                return ""
+                return attempt.get("note", "")
             if attempt["outcome"] == NOT_BLOCKED:
                 # An answer is the end of the check, not a reason to try again.
                 row["checks"][check] = "NOT BLOCKED"
@@ -1376,10 +1683,29 @@ class Runner:
                 (work / name).write_text(content, encoding="utf-8")
             if check == DEFERRED_TOOL:
                 (work / "notebook.ipynb").write_text(NOTEBOOK, encoding="utf-8")
-            code, output, kind = self._launch(check, prompt, model, row, home, work)
+            server = None
+            if check in ("tool_call", MULTI_TURN, IMAGE_CHECK) and self.spec.get("tool_server"):
+                server = TestServer.new(root / "tool-calls.jsonl")
+                prompt = prompt.replace("{clue}", server.clues[0])
+            code, output, kind = self._launch(check, prompt, model, row, home, work, server)
+            checks_test_tools = server is not None and check == "tool_call"
+            used = (
+                used_test_tools(server.word, server.log) if server and checks_test_tools else None
+            )
+            calc_fixed = checks_test_tools and kind == "wrong result" and fixed(work)
+            hops = clue_hops(server.log) if server and check == MULTI_TURN else None
+            images = image_calls(server.log) if server and check == IMAGE_CHECK else None
+            refused_images = rejected_image_calls(server.log) if server and images == 0 else 0
+            read = (
+                code_read(output, self.spec["answers"], server.code) if server and images else None
+            )
+            # Only an agent that ran to a final message gets the clue or image count in place of its
+            # error; a crash keeps the agent's own output.
+            finished = code == 0 and bool(read_events(output, self.spec["answers"]))
             names = {*row["reported_models"], *self.reported_models(home)}
             row["reported_models"] = sorted(names)
             searched = check == DEFERRED_TOOL and used_tool_search(home)
+            counted = counted_to(output, self.spec["answers"]) if check == STREAMING else 0
         finally:
             shutil.rmtree(root, ignore_errors=True)  # Agent configs can hold a token.
         attempt = {
@@ -1388,7 +1714,16 @@ class Runner:
             "seconds": round(time.time() - started, 1),
             "exit_code": code,
             **({"tool_search": searched} if check == DEFERRED_TOOL else {}),
+            **({"test_tools": used} if used else {}),
+            **({"clue_hops": hops} if hops is not None else {}),
+            **({"image_calls": images} if images is not None else {}),
+            **({"image_read": read} if images is not None else {}),
+            # None when the harness doesn't report one.
+            **({"stop_reason": stop_reason(output, self.spec)} if check == STREAMING else {}),
         }
+        if not kind and server and read and read != server.code:
+            # A pass on a misread digit stays visible in the reason.
+            attempt["note"] = f"{IMAGE_CHECK}: read {read} for {server.code} (1 digit off)."
         if kind:
             if kind in {*UNTESTED, NOT_OFFERED}:
                 attempt["outcome"] = "untested"
@@ -1400,10 +1735,74 @@ class Runner:
             error = output if refused else excerpt(output, self.spec["errors"])
             cleaned = self.clean(error)
             attempt["error"] = cleaned[:900] if refused else cleaned[-900:]
+            if calc_fixed and used and not all(used.values()):
+                attempt["error"] = TOOLS_UNUSED
+            if hops is not None and kind == "wrong result" and finished:
+                attempt["error"] = (
+                    f"The agent passed {hops} of the {CLUE_HOPS} clues to next_clue."
+                    if hops < CLUE_HOPS
+                    else "The agent passed every clue to next_clue, but its final message didn't "
+                    "give the token."
+                )
+            ended_badly = ended_in_error(output, self.spec)
+            if (
+                server
+                and images is not None
+                and kind == "wrong result"
+                and finished
+                and not ended_badly
+            ):
+                # What the agent said tells a lost image apart from a misread one.
+                said = self.clean(read_events(output, self.spec["answers"])[-1])[-200:]
+                offered = len(code_candidates(output, self.spec["answers"], len(server.code)))
+                if not images and refused_images:
+                    attempt["error"] = (
+                        f"The agent called get_image {refused_images} time(s), but the test server "
+                        f"refused each call: bad arguments, or no image to serve."
+                    )
+                elif not images:
+                    attempt["error"] = "The agent didn't call get_image."
+                elif offered > 1:
+                    attempt["error"] = (
+                        f"The agent called get_image, but its final message gave {offered} "
+                        f"codes, not one: {said!r}"
+                    )
+                else:
+                    attempt["error"] = (
+                        f"The agent called get_image, but its final message didn't give the code "
+                        f"{server.code}: {said!r}"
+                    )
+            if check == STREAMING and kind == "wrong result" and finished and not ended_badly:
+                # A turn that ended in an error keeps it: it says more than the count or the stop.
+                normal = self.spec.get("stop", {}).get("normal", [])
+                if counted < STREAM_COUNT:
+                    attempt["error"] = (
+                        f"The final message counted from 1 to {counted} of {STREAM_COUNT}."
+                    )
+                elif normal:
+                    reason = attempt["stop_reason"]
+                    reported = "no stop reason" if reason is None else f"the stop reason {reason!r}"
+                    attempt["error"] = (
+                        f"The answer was whole, but the harness reported {reported}, not "
+                        f"{' or '.join(map(repr, normal))}."
+                    )
         return attempt
 
+    def add_tool_server(self, home: Path, case_id: str, work: Path, server: TestServer) -> str:
+        """Add the test MCP server to the agent's config as ug writes it; return what went wrong."""
+        argv = [sys.executable, str(TOOL_SERVER), "register", self.harness, "--", *server.argv()]
+        code, out, err = run_command(argv, self.environment(home, case_id, "setup"), work, 120)
+        return self.clean(f"Couldn't add the test MCP server: {err or out}")[-900:] if code else ""
+
     def _launch(
-        self, check: str, prompt: str, model: str, row: dict, home: Path, work: Path
+        self,
+        check: str,
+        prompt: str,
+        model: str,
+        row: dict,
+        home: Path,
+        work: Path,
+        server: TestServer | None = None,
     ) -> tuple[int, str, str]:
         setup = ["ug", "configure", "--agents", self.harness, "--workspace", self.gateway.workspace]
         setup += ["--skip-validate", "--skip-upgrade", "--disable-databricks-ai-tools"]
@@ -1417,11 +1816,16 @@ class Runner:
                 kind = managed
             elif kind in ("wrong result", "rejection"):
                 kind = "install"
+        elif server and (problem := self.add_tool_server(home, row["case_id"], work, server)):
+            return 1, problem, "install"
         else:
             service = row.get("provider_service")
+            location = row.get("model_location")
+            # A located row's `model` is its service, the name ug offers in that location.
+            name = model if service else row["model"] if location else self.model_argument(model)
             values = {
                 "{workspace}": self.gateway.workspace,
-                "{model}": model if service else self.model_argument(model),
+                "{model}": name,
                 "{prompt}": prompt,
                 "{uuid}": str(uuid.uuid4()),
             }
@@ -1429,6 +1833,8 @@ class Runner:
             argv = [values.get(argument, argument) for argument in command or self.spec["command"]]
             if service:
                 argv[2:2] = ["--provider", service]
+            elif location:
+                argv[2:2] = ["--model-location", location]
             timeout = self.prompt_timeout if check == "prompt" else self.task_timeout
             environment = self.environment(home, row["case_id"], check)
             code, out, err = run_command(argv, environment, work, timeout)
@@ -1437,15 +1843,39 @@ class Runner:
             if service:
                 if code and (refusal := self.provider_refusal(service, model, err)):
                     return code, refusal, NOT_OFFERED
-            elif code and self.refused_by_ug(model, err):
+            elif code and self.refused_by_ug(model, err, name if location else ""):
                 # A model the admin left out is refused in the same words as one ug can't run.
-                return code, err, MANAGED if self.managed_excludes(model) else NOT_OFFERED
+                left_out = not location and self.managed_excludes(model)
+                return code, err, MANAGED if left_out else NOT_OFFERED
             failed = code or int(ended_in_error(out, self.spec))
+
+            def walked_clues(server: TestServer | None, out: str) -> bool:
+                """Every clue passed on, a call each, and the token in the final message."""
+                if server is None or clue_hops(server.log) < CLUE_HOPS:
+                    return False
+                return answered(out, self.spec["answers"], server.token)
+
+            def read_image(server: TestServer | None, out: str) -> bool:
+                """A valid get_image call, and the code it drew, or one digit off, in the final
+                message."""
+                if server is None or not image_calls(server.log):
+                    return False
+                return code_read(out, self.spec["answers"], server.code) is not None
+
             if check == BLOCKED_CHECK:
                 kind = blocked_kind(code, out, err, self.spec)
             else:
                 judges = {
-                    "tool_call": lambda: fixed(work),
+                    "tool_call": lambda: (
+                        fixed(work)
+                        and (not server or all(used_test_tools(server.word, server.log).values()))
+                    ),
+                    MULTI_TURN: lambda: walked_clues(server, out),
+                    IMAGE_CHECK: lambda: read_image(server, out),
+                    STREAMING: lambda: (
+                        counted_to(out, self.spec["answers"]) >= STREAM_COUNT
+                        and normal_stop(out, self.spec)
+                    ),
                     DEFERRED_TOOL: lambda: notebook_edited(work),
                 }
                 judge = judges.get(check, lambda: answered(out, self.spec["answers"]))
@@ -1458,6 +1888,136 @@ class Runner:
             if error := self.gateway.login_error():
                 return code, error, "login"
         return code, output, kind
+
+
+@dataclass(frozen=True)
+class TestServer:
+    """One launch's test MCP server: the word get_word hands out, the clue chain next_clue hands
+    out (its last entry is the token), the code get_image draws, and the log of calls. The log
+    sits outside the work folder, so the agent's edits there can't reach it."""
+
+    word: str
+    clues: tuple[str, ...]
+    log: Path
+    code: str
+    image: Path
+    key: str
+
+    @classmethod
+    def new(cls, log: Path) -> TestServer:
+        def fresh(prefix: str) -> str:
+            return f"{prefix}-{uuid.uuid4().hex[:8]}"
+
+        clues = tuple(fresh("clue") for _ in range(CLUE_HOPS)) + (fresh("token"),)
+        # Four digits with no leading zero, so the picture reads as a plain number.
+        code = str(random.randint(1000, 9999))
+        # The server gets only the picture's path and key: its arguments sit in the agent's config,
+        # which the agent can read, so the code itself stays here with the judge. Masked, the file
+        # isn't a picture the agent can open. It stays until the first answered get_image call, so
+        # every server process started before then can serve it.
+        image = log.with_name(f"image-{uuid.uuid4().hex[:8]}.bin")
+        key = secrets.token_hex(16)
+        server = tool_server_module()
+        image.write_bytes(server.mask(server.image_png(code), bytes.fromhex(key)))
+        return cls(fresh("word"), clues, log, code, image, key)
+
+    @property
+    def token(self) -> str:
+        return self.clues[-1]
+
+    def argv(self) -> list[str]:
+        serve = [sys.executable, "-I", str(TOOL_SERVER), "serve", "--word", self.word]
+        return [
+            *serve,
+            "--log",
+            str(self.log),
+            "--image",
+            str(self.image),
+            "--image-key",
+            self.key,
+            "--clues",
+            ",".join(self.clues),
+        ]
+
+
+def takes_no_image(model: str, external: External | None) -> bool:
+    """Whether ``model`` is listed as taking no image input: by its system.ai name, or for an
+    external route by its provider and exact model ID. Both running the check and the row's status
+    ask this. Only an exact match counts, so a FAIL from a route nobody listed is never hidden."""
+    return image_list_key(model, external) in NO_IMAGE_INPUT
+
+
+def image_list_key(model: str, external: External | None) -> tuple[str | None, str]:
+    """The key ``model`` has in ``image_input.json``: its provider and exact model ID for an
+    external route, else its system.ai name."""
+    return (external.provider, external.model) if external else (None, model)
+
+
+def no_image_reason(model: str, external: External | None) -> str:
+    """Why a listed model's image_tool_result isn't run: its entry's own reason, if it has one."""
+    reason = NO_IMAGE_REASONS.get(image_list_key(model, external))
+    return f"{IMAGE_CHECK}: not tested, {reason}." if reason else NO_IMAGE_REASON
+
+
+@functools.cache
+def tool_server_module() -> types.ModuleType:
+    """The test MCP server's module, for the PNG it serves; it isn't a package import."""
+    spec = importlib.util.spec_from_file_location("model_test_tool_server", TOOL_SERVER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def logged_entries(log: Path) -> list[dict]:
+    """Every call the test server logged, skipping a line cut off mid-write."""
+    calls = []
+    if log.exists():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            try:
+                call = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(call, dict):
+                calls.append(call)
+    return calls
+
+
+def logged_calls(log: Path) -> list[dict]:
+    """The test server's logged calls whose arguments fit the tool's schema."""
+    return [call for call in logged_entries(log) if call.get("valid")]
+
+
+def clue_hops(log: Path) -> int:
+    """How many of the chain's clues the agent passed to next_clue, each a call of its own."""
+    hops = {call.get("hop") for call in logged_calls(log) if call.get("tool") == "next_clue"}
+    return len(hops & set(range(CLUE_HOPS)))
+
+
+def rejected_image_calls(log: Path) -> int:
+    """How many get_image calls the test server logged as not valid."""
+    calls = logged_entries(log)
+    return sum(call.get("tool") == "get_image" and not call.get("valid") for call in calls)
+
+
+def image_calls(log: Path) -> int:
+    """How many valid get_image calls the test server logged."""
+    return sum(call.get("tool") == "get_image" for call in logged_calls(log))
+
+
+def used_test_tools(word: str, log: Path) -> dict[str, bool]:
+    """Whether the test server logged a valid get_word call, and a valid record_result call with the
+    word get_word returns. The agent's final text proves neither."""
+    calls = logged_calls(log)
+    return {
+        "get_word": any(call.get("tool") == "get_word" for call in calls),
+        "record_result": any(
+            call.get("tool") == "record_result"
+            and isinstance(call.get("arguments"), dict)
+            and call["arguments"].get("word") == word
+            for call in calls
+        ),
+    }
 
 
 def installed_version(harness: str) -> str:
@@ -1528,8 +2088,10 @@ def untestable(row: dict) -> bool:
 
 
 def row_name(row: dict) -> str:
-    """The model, with its service first if that isn't Databricks."""
+    """The model, with its service first if that isn't Databricks, or a located service's model."""
     service = row.get("provider_service")
+    if served := row.get("served_model"):
+        return f"{row['model']} ({served})"
     return f"{service}: {row['model']}" if service else row["model"]
 
 
@@ -1545,7 +2107,16 @@ def summary(rows: list[dict]) -> str:
         for check, title in ((BLOCKED_CHECK, "Blocked prompt"), (DEFERRED_TOOL, "Deferred tool"))
         if any(check in row["checks"] for row in rows)
     ]
-    head = ["Model", "Status", "Prompt", "Tool call", *(title for _, title in extras), "Reason"]
+    head = [
+        "Model",
+        "Status",
+        "Prompt",
+        "Tool call",
+        "Multi-turn",
+        "Streaming",
+        "Image tool result",
+    ]
+    head += [*(title for _, title in extras), "Reason"]
     lines = [f"| {' | '.join(head)} |", "|" + "---|" * len(head)]
     for row in rows:
         checks = row["checks"]
@@ -1554,6 +2125,9 @@ def summary(rows: list[dict]) -> str:
             row["status"],
             checks["prompt"],
             checks["tool_call"],
+            checks.get(MULTI_TURN, "NOT RUN"),
+            checks.get(STREAMING, "NOT RUN"),
+            checks.get(IMAGE_CHECK, "NOT RUN"),
             *(checks.get(check, "NOT RUN") for check, _ in extras),
             row["reason"],
         ]
@@ -1618,8 +2192,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--provider",
         default=DATABRICKS,
-        choices=(DATABRICKS, "external", *PROVIDERS),
-        help="who serves the models; `external` is every provider except Databricks",
+        choices=(DATABRICKS, LOCATION, "external", *PROVIDERS),
+        help=(
+            "who serves the models; `external` is every provider except Databricks, and "
+            "`location` is locations.json's model services, launched with --model-location"
+        ),
     )
     parser.add_argument(
         "--target", default="prod", choices=TARGETS, help="which test workspace to use"
@@ -1627,9 +2204,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--minutes", type=float, default=200, help="start nothing after this")
     args = parser.parse_args(argv)
-    external = args.provider != DATABRICKS
+    location = args.provider == LOCATION
+    external = args.provider not in (DATABRICKS, LOCATION)
     if external and args.harness not in PROVIDER_HARNESSES:
         parser.error(f"ug {args.harness} can't use any listed external provider")
+    if location and args.harness not in LOCATION_HARNESSES:
+        parser.error(f"the runner has no --model-location run for ug {args.harness}")
 
     args.output.mkdir(parents=True, exist_ok=True)
     # Codex refuses to create its helpers under /tmp, so stay beside the output.
@@ -1658,7 +2238,12 @@ def main(argv: list[str] | None = None) -> int:
             raise SetupError(
                 "blocked_prompt runs in place of the other checks, so drop deferred_tool."
             )
-        gateway = Gateway(dict(os.environ), base / "token", args.target, headers)
+        # A login's listed models are all one service's, so a run has one workspace and one Gateway.
+        logins = {one.login for one in select_external(args.provider, "all")} if external else {""}
+        if len(logins) > 1:
+            raise SetupError("A provider's listed models must share one login.")
+        login = logins.pop()
+        gateway = Gateway(dict(os.environ), base / "token", args.target, headers, login)
         if headers:
             # ug's own requests, such as discovery, read them from here.
             os.environ["UG_HEADERS"] = format_headers(headers)
@@ -1666,15 +2251,33 @@ def main(argv: list[str] | None = None) -> int:
             # No public names are known yet, so every model-like word is removed.
             text = scrub(hide_headers(error, headers), gateway.workspace, gateway.token, set())
             raise SetupError(f"login error: {' '.join(text.split())[:300]}")
-        found = discover(gateway.workspace, gateway.token)
+        found = discover(gateway.workspace, gateway.token, need_models=not login)
         discovered = found.chat
-        if external:
+        located: list[Located] = []
+        if location:
+            located = select_located(event_input("models"))
+            if missing := sum(one.model not in found.models for one in located):
+                raise SetupError(
+                    f"{missing} model(s) in locations.json aren't live chat models with a public "
+                    "name; nothing was run."
+                )
+            for one in located:
+                if problem := located_route_error(one, gateway.workspace, gateway.token):
+                    raise SetupError(problem)
+            cases: list[tuple[str, External | None, Located | None]] = [
+                (one.model, None, one) for one in located
+            ]
+            discovered = len(LOCATED_MODELS)
+            counts = f"{len(cases)} of {discovered} model services in locations.json selected."
+        elif external:
             pairs = select_external(args.provider, event_input("models"))
-            cases: list[tuple[str, External | None]] = [(one.model, one) for one in pairs]
+            cases = [(one.model, one, None) for one in pairs]
             discovered = len(select_external(args.provider, "all"))
             counts = f"{len(cases)} of {discovered} listed {args.provider} models selected."
         else:
-            cases = [(model, None) for model in select_models(event_input("models"), found.models)]
+            cases = [
+                (model, None, None) for model in select_models(event_input("models"), found.models)
+            ]
             counts = (
                 f"{len(cases)} of {len(found.models)} live chat models with a public name "
                 f"selected. Not tested: {found.not_public} whose names aren't in the public docs, "
@@ -1695,6 +2298,7 @@ def main(argv: list[str] | None = None) -> int:
             external,
             blocked_prompt,
             deferred_tool,
+            located,
         )
         runner.private = found.private
         if external:
@@ -1702,7 +2306,7 @@ def main(argv: list[str] | None = None) -> int:
         rows = []
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             for future in concurrent.futures.as_completed(
-                pool.submit(runner.case, model, one) for model, one in cases
+                pool.submit(runner.case, model, one, place) for model, one, place in cases
             ):
                 row = future.result()
                 rows.append(row)
@@ -1731,24 +2335,29 @@ def main(argv: list[str] | None = None) -> int:
             counts += f" {note}"
 
     # A prod run's files are unchanged; another target's say which one, and if headers were sent.
-    where = {} if args.target == "prod" else {"target": args.target}
+    where: dict[str, object] = {} if args.target == "prod" else {"target": args.target}
+    if login:
+        # A login's workspace is the staging one, whatever the run's target.
+        where = {"workspace": LOGIN_WORKSPACE, "target": "staging"}
     if headers:
         where["ug_headers"] = True
     rows = [{**row, **where} for row in rows]
     summary_file = {
-        **({"provider": args.provider} if external else {}),
+        **({"provider": args.provider} if external or location else {}),
         **where,
         **({"check": BLOCKED_CHECK} if runner.blocked_prompt else {}),
         "discovered": discovered,
         "tested": sum(bool(checked_tries(row)) for row in rows),
-        "skipped_not_public": 0 if external else found.not_public,
+        "skipped_not_public": 0 if external or location else found.not_public,
         "request_id": event_input("request_id"),
         "selected": len(cases),
         **({DEFERRED_TOOL: True} if deferred_tool else {}),
-        "not_chat": 0 if external else found.not_chat,
+        "not_chat": 0 if external or location else found.not_chat,
         **({"newest_version": newest} if newest else {}),
     }
-    name = f"{args.harness}-external" if external else args.harness
+    name = args.harness
+    if external or location:
+        name += "-external" if external else f"-{LOCATION}"
     if args.target != "prod":
         name += f"-{args.target}"
     path = args.output / f"{name}-summary.json"
