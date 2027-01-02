@@ -2651,6 +2651,15 @@ def test_disable_saves_cowork_opt_out_over_a_later_managed_default(cowork_cli, m
     assert not (root / cowork_routing.CONFIG_FILENAME).exists()
 
 
+def _switch_workspace_in_picker(*args, **kwargs):
+    # Another terminal selects a different workspace while this picker is open.
+    other = state.load_state()
+    other["workspace"] = "https://other.example.com"
+    other["workspace_id"] = "other-id"
+    state.save_state(other)
+    return ["cowork"]
+
+
 def test_picker_disable_saves_no_cowork_opt_out_when_the_workspace_changes(cowork_cli, monkeypatch):
     from ucode.smart_routing import controls
 
@@ -2660,15 +2669,7 @@ def test_picker_disable_saves_no_cowork_opt_out_when_the_workspace_changes(cowor
     state.save_state(saved)
     monkeypatch.setattr(controls, "has_terminal", lambda: True)
 
-    def switch_workspace(*args, **kwargs):
-        # Another terminal selects a different workspace while this picker is open.
-        other = state.load_state()
-        other["workspace"] = "https://other.example.com"
-        other["workspace_id"] = "other-id"
-        state.save_state(other)
-        return ["cowork"]
-
-    monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", switch_workspace)
+    monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", _switch_workspace_in_picker)
     monkeypatch.setattr(cowork, "configure_cowork", lambda *a, **kw: pytest.fail("unexpected"))
     result = runner.invoke(cli.app, ["smart-router", "disable"])
     assert result.exit_code == 1, result.output
@@ -2732,15 +2733,7 @@ def test_unified_smart_router_picker_aborts_when_the_workspace_changes(
     monkeypatch.setattr(controls, "has_terminal", lambda: True)
     shown = state.load_state()
 
-    def switch_workspace(*args, **kwargs):
-        # Another terminal selects a different workspace while this picker is open.
-        other = state.load_state()
-        other["workspace"] = "https://other.example.com"
-        other["workspace_id"] = "other-id"
-        state.save_state(other)
-        return ["cowork"]
-
-    monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", switch_workspace)
+    monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", _switch_workspace_in_picker)
     monkeypatch.setattr(
         cowork, "configure_cowork", lambda *a, **kw: pytest.fail("refreshed another workspace")
     )
