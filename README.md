@@ -1564,7 +1564,9 @@ agents and UG-routed sessions retain their
 existing behavior. The status command lists other agent integrations as not yet
 supported for direct launches. Cowork requires UG,
 a configured Claude Desktop profile and Claude Desktop Cowork opened once. Restart
-Desktop after a change. `ug cowork-smart-routing on|off|status` remains available.
+Desktop after a change. `disable` saves an explicit off for Cowork even when it is
+already off by default, so a later managed `smart_routing.enabled` default won't turn
+Cowork on until you run `enable`. `ug cowork-smart-routing on|off|status` remains available.
 
 ### Smart Router demo and doctor
 
