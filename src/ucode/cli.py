@@ -2918,8 +2918,9 @@ def smart_router_callback(ctx: typer.Context) -> None:
         from ucode.smart_routing import controls
 
         if not controls.has_terminal():
+            # Keep no_args_is_help's usage exit, so scripts that relied on a failure still get one.
             typer.echo(ctx.get_help())
-            return
+            raise typer.Exit(2)
         controls.interactive()
 
 
