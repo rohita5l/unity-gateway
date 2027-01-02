@@ -120,7 +120,7 @@ def _agent_text(model: str) -> str:
             "---",
             f"name: {json.dumps(name.partition(':')[2])}",
             f"description: {json.dumps(details['description'])}",
-            f"model: {json.dumps(model)}",
+            f"model: {json.dumps(details['model'])}",
             "---",
             "",
             _MARKER,
@@ -621,7 +621,9 @@ def route(
     detail = result.get("hookSpecificOutput") if isinstance(result, dict) else None
     updated = detail.get("updatedInput") if isinstance(detail, dict) else None
     selected = updated.get("subagent_type") if isinstance(updated, dict) else None
-    if not isinstance(selected, str) or not selected.startswith("ug-smart-router:"):
+    if not isinstance(selected, str) or not selected.startswith(
+        f"{v2.CLAUDE_ROUTING_PLUGIN_NAME}:"
+    ):
         return None
     slug = selected.partition(":")[2]
     matching = [model for model in models if _agent_path(model, root).stem == slug]
