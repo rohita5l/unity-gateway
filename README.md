@@ -1558,9 +1558,12 @@ agent integrations as not yet supported for direct launches. Cowork requires
 must have been opened once. Restart Desktop after a change.
 `enable` and `disable` save an explicit Cowork preference that overrides the
 workspace's managed `smart_routing.enabled` default; `status` shows `(preference)`
-for it and `(managed default)` while Cowork follows the workspace. `disable` saves
-an explicit off even when Cowork is already off by default, so a later managed
-default won't turn Cowork on until you run `enable`.
+for it, `(managed default)` while the workspace turns Cowork on, and `(default)`
+when Cowork is off with no preference and no managed default turning it on.
+`disable` saves an explicit off even when Cowork is already off by default, so a
+later managed default won't turn Cowork on until you run `enable`. Run
+`ug configure` first: on an unconfigured workspace, `disable` saves nothing and
+reports that Smart Router is already off.
 `ug cowork-smart-routing on|off|status` remains available.
 
 ### Smart Router demo and doctor
