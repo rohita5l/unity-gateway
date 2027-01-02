@@ -2759,6 +2759,8 @@ def test_unified_smart_router_picker_aborts_when_the_workspace_changes(
 
 
 def test_unified_smart_router_disable_all_is_a_noop_without_cowork(cowork_cli, monkeypatch):
+    from ucode.smart_routing import native_claude
+
     runner, root, _ = cowork_cli
     saved = state.load_state()
     saved.pop("profile", None)
@@ -2768,11 +2770,15 @@ def test_unified_smart_router_disable_all_is_a_noop_without_cowork(cowork_cli, m
     with monkeypatch.context() as untouched:
         untouched.setattr(cowork, "configure_cowork", lambda *a, **kw: pytest.fail("unexpected"))
         result = runner.invoke(cli.app, ["smart-router", "disable", "--all"])
+    # --all includes Claude, which always runs its off path; Cowork is skipped as already off.
     assert result.exit_code == 0, result.output
-    assert "already off" in result.output
+    assert "Claude Code Smart Router preference is off" in result.output
     assert "profile" not in result.output
-    assert state.load_state() == before
+    after = state.load_state()
+    assert after[cowork_routing.ENABLED_STATE_KEY] is False
+    assert {k: v for k, v in after.items() if k != native_claude.ENABLED_KEY} == before
     assert not (root / cowork_routing.CONFIG_FILENAME).exists()
+    before = after
     # Naming Cowork, or picking it, is the same no-op when it is already off.
     named = runner.invoke(cli.app, ["smart-router", "disable", "--agents", "cowork"])
     assert named.exit_code == 0, named.output
