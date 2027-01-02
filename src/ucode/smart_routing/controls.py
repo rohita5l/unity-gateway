@@ -131,8 +131,11 @@ def _apply(names: list[str], enabled: bool, *, shown: tuple | None = None) -> No
         raise typer.Exit(1)
 
 
-def _save_cowork_opt_out(shown: tuple | None = None) -> None:
-    """Pin Cowork off when it is off only by default, so a later managed default can't turn it on."""
+def _save_cowork_opt_out(shown: tuple | None = None) -> bool:
+    """Pin Cowork off when it is off only by default, so a later managed default can't turn it on.
+
+    Returns whether it saved the preference.
+    """
     from ucode.agents.desktop import cowork_routing
     from ucode.state import load_state, save_state
     from ucode.ui import print_err
@@ -143,11 +146,12 @@ def _save_cowork_opt_out(shown: tuple | None = None) -> None:
         print_err("The selected workspace changed while the picker was open. Nothing was saved.")
         raise typer.Exit(1)
     if isinstance(state.get(cowork_routing.ENABLED_STATE_KEY), bool):
-        return
+        return False
     if not state.get("workspace") or not state.get("profile"):
-        return
+        return False
     state[cowork_routing.ENABLED_STATE_KEY] = False
     save_state(state)  # Routing is already off, so the plugin needs no refresh.
+    return True
 
 
 def change(
@@ -216,11 +220,16 @@ def change(
         # Turning off Cowork when it is already off is a no-op, not a setup error. Other
         # targets always run their off path, which keeps an opt-out a stale policy hides.
         current = _enabled()
-        if "cowork" in names and "cowork" not in current:
-            _save_cowork_opt_out(shown)
+        saved = "cowork" in names and "cowork" not in current and _save_cowork_opt_out(shown)
+        if saved:
+            typer.echo(
+                "Cowork is already off. Saved an off preference, "
+                "so a managed default won't turn it on."
+            )
         names = [name for name in names if name != "cowork" or name in current]
         if not names:
-            typer.echo("Smart Router is already off. Nothing changed.")
+            if not saved:
+                typer.echo("Smart Router is already off. Nothing changed.")
             return
     _apply(names, enabled, shown=shown)
 
