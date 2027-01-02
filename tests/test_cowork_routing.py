@@ -2639,6 +2639,8 @@ def test_disable_saves_cowork_opt_out_over_a_later_managed_default(cowork_cli, m
     disabled = runner.invoke(cli.app, ["smart-router", "disable", *flags])
     assert disabled.exit_code == 0, disabled.output
     assert state.load_state()[cowork_routing.ENABLED_STATE_KEY] is False
+    assert "Saved an off preference" in disabled.output
+    assert "Nothing changed" not in disabled.output
     publish(True)
     assert not cowork_routing.is_enabled(state.load_state())
     status = runner.invoke(cli.app, ["smart-router", "status"])
@@ -2791,6 +2793,7 @@ def test_unified_smart_router_disable_all_is_a_noop_without_cowork(cowork_cli, m
     named = runner.invoke(cli.app, ["smart-router", "disable", "--agents", "cowork"])
     assert named.exit_code == 0, named.output
     assert "already off" in named.output
+    assert "Saved an off preference" not in named.output
     assert "profile" not in named.output
     from ucode.smart_routing import controls
 
@@ -2865,7 +2868,8 @@ def test_unified_smart_router_picker_managed_default_cowork(cowork_cli, monkeypa
 
 def test_smart_router_noninteractive_help():
     result = CliRunner().invoke(cli.app, ["smart-router"])
-    assert result.exit_code == 0, result.output
+    # Like the old no_args_is_help, a bare call without a terminal is a usage error for scripts.
+    assert result.exit_code == 2, result.output
     assert "demo" in result.output and "status" in result.output
 
 
@@ -2889,5 +2893,5 @@ def test_smart_router_prints_help_without_a_full_terminal(monkeypatch, stdin_tty
         "ucode.ui.prompt_for_multi_selection", lambda *a, **kw: pytest.fail("picker opened")
     )
     result = CliRunner().invoke(cli.app, ["smart-router"])
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 2, result.output
     assert "status" in result.output
