@@ -6,16 +6,20 @@ import base64
 import http.client
 import importlib.util
 import io
+import itertools
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 
 import pytest
@@ -52,6 +56,9 @@ LIVE = [
     ("some-embedder-2", ("mlflow/v1/embeddings",)),
 ]
 
+# The Anthropic company-key service's login: a service principal in another workspace.
+LOGIN_URL = "https://my-login-workspace.staging.cloud.databricks.com"
+LOGIN_VALUES = (LOGIN_URL, "my-login-client-id", "my-login-client-secret")
 STUB = """#!{python}
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -59,6 +66,10 @@ if "--version" in args:
     print("{version}")
     sys.exit()
 if args[0] == "configure":
+    sys.exit()
+mcp = pathlib.Path.home() / ".stub-mcp.json"
+if args[:2] == ["mcp", "add"]:
+    mcp.write_text(json.dumps(args[args.index("--") + 1:]))
     sys.exit()
 mode = os.environ["PATH"].split(os.pathsep)[0].rsplit("-", 1)[1]
 pathlib.Path(sys.argv[0]).with_name("env.json").write_text(json.dumps(dict(os.environ)))
@@ -79,6 +90,119 @@ if "calc.py" in " ".join(args):
         pathlib.Path("calc.py").write_text("def add(a, b):\\n    return 5\\n")
     else:
         pathlib.Path("calc.py").write_text("def add(a, b):\\n    return a + b\\n")
+answer = "Canberra"
+import re
+counting = "whole numbers from 1 to" in " ".join(args)
+if counting:
+    answer = "Sure: " + " ".join(map(str, range(1, 151 if mode == "shortcount" else 301)))
+# Claude Code's --allowedTools names next_clue on every launch, so look for the clue itself.
+first_clue = re.search(r"clue-[0-9a-f]{{8}}", " ".join(args))
+if "calc.py" in " ".join(args) and mcp.exists() and mode == "textonly":
+    server = json.loads(mcp.read_text())
+    answer = server[server.index("--word") + 1]
+elif first_clue and mcp.exists() and mode == "textonly":
+    server = json.loads(mcp.read_text())
+    answer = server[server.index("--clues") + 1].rsplit(",", 1)[1]
+def serve():
+    import subprocess
+    argv = json.loads(mcp.read_text())
+    if mode == "refusedimage":
+        # A server that can't read the picture refuses get_image.
+        argv[argv.index("--image-key") + 1] = "00"
+    server = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    def rpc(number, method, params):
+        message = {{"jsonrpc": "2.0", "id": number, "method": method, "params": params}}
+        server.stdin.write(json.dumps(message) + "\\n")
+        server.stdin.flush()
+        return json.loads(server.stdout.readline())["result"]
+    rpc(1, "initialize", {{"protocolVersion": "2025-06-18"}})
+    server.stdin.write(json.dumps({{"jsonrpc": "2.0", "method": "notifications/initialized"}}) + "\\n")
+    return server, rpc
+if first_clue and mcp.exists() and mode not in ("notools", "textonly"):
+    server, rpc = serve()
+    # Walk the chain the way a model would, one call per clue, unless the mode cuts it short.
+    reply = first_clue.group()
+    for number in range(1 if mode in ("skipclue", "crashclue") else 9):
+        text = rpc(2 + number, "tools/call", {{"name": "next_clue", "arguments": {{"clue": reply}}}})
+        text = text["content"][0]["text"]
+        reply = text.rsplit(" ", 1)[1].rstrip(".")
+        if text.startswith("The token"):
+            break
+    answer = "Canberra" if mode == "notoken" else reply
+    server.stdin.close()
+    server.wait()
+    if mode == "crashclue":
+        sys.exit("Error: the agent fell over mid-chain")
+elif "calc.py" in " ".join(args) and mcp.exists() and mode not in ("notools", "textonly"):
+    server, rpc = serve()
+    word = rpc(2, "tools/call", {{"name": "get_word", "arguments": {{}}}})["content"][0]["text"]
+    notes = {{"nonote": {{}}, "stringnote": {{"note": "done"}}, "badnote": {{"note": 5}}}}
+    arguments = {{"word": "other" if mode == "otherword" else word, **notes.get(mode, {{"note": None}})}}
+    rpc(3, "tools/call", {{"name": "record_result", "arguments": arguments}})
+    server.stdin.close()
+    server.wait()
+# The image prompt asks for a code that's only in the picture, so the stub reads the picture: from
+# the get_image result, or from the image file when the mode skips the call. It records what the
+# agent could see, so a test can check the code is nowhere else.
+if "4-digit code" in " ".join(args) and mcp.exists():
+    import base64, hashlib, importlib.util, struct, zlib
+    drawn = json.loads(mcp.read_text())
+    image = pathlib.Path(drawn[drawn.index("--image") + 1])
+    if mode == "twostarts":
+        # A harness that starts the server twice before any call: the first process serves the
+        # picture, then goes, and the agent's next call reaches the second.
+        first, first_rpc = serve()
+        second = serve()
+        first_rpc(2, "tools/call", {{"name": "get_image", "arguments": {{}}}})
+        first.stdin.close()
+        first.wait()
+    if mode not in ("noimage", "nearnoimage", "notools", "textonly"):
+        server, rpc = second if mode == "twostarts" else serve()
+        result = rpc(2, "tools/call", {{"name": "get_image", "arguments": {{}}}})
+        server.stdin.close()
+        server.wait()
+        png = base64.b64decode(result["content"][0].get("data", ""))
+    else:
+        # Skipping the call, the stub decodes the masked file with the key in its own config.
+        raw = image.read_bytes()
+        key = bytes.fromhex(drawn[drawn.index("--image-key") + 1])
+        stream = hashlib.shake_256(key).digest(len(raw))
+        png = bytes(byte ^ other for byte, other in zip(raw, stream))
+    answer = "I couldn't get the image."
+    if png:
+        found = importlib.util.spec_from_file_location(
+            "font", next(part for part in drawn if part.endswith("tool_server.py"))
+        )
+        font = importlib.util.module_from_spec(found)
+        found.loader.exec_module(font)
+        width = struct.unpack(">I", png[16:20])[0]
+        start = png.index(b"IDAT")
+        lines = zlib.decompress(png[start + 4 : start + 4 + struct.unpack(">I", png[start - 4 : start])[0]])
+        tall, wide = len(font.glyph("0")), len(font.glyph("0")[0])
+        rows = [lines[y * (width + 1) + 1 : (y + 1) * (width + 1)] for y in range(font.MARGIN, font.MARGIN + tall)]
+        answer = ""
+        for left in range(font.MARGIN, width - font.MARGIN, wide + font.GAP):
+            place = tuple(row[left : left + wide] for row in rows)
+            answer += next(digit for digit in "0123456789" if font.glyph(digit) == place)
+    files = [*pathlib.Path.home().rglob("*"), *pathlib.Path.cwd().rglob("*")]
+    seen = {{
+        "args": args,
+        "env": dict(os.environ),
+        "files": {{str(path): path.read_text(errors="replace") for path in files if path.is_file()}},
+        "drawn": answer,
+        "image_left": image.exists(),
+    }}
+    pathlib.Path(sys.argv[0]).with_name("image.json").write_text(json.dumps(seen))
+    # Shift digits by 5 so a wrong one can't land back on the drawn digit.
+    shift = lambda digit: str((int(digit) + 5) % 10)
+    if mode in ("wrongcode", "imageerror"):
+        answer = shift(answer[0]) + shift(answer[1]) + answer[2:]
+    if mode in ("nearcode", "nearnoimage"):
+        answer = answer[:3] + shift(answer[3])
+    if mode == "shortcode":
+        answer = answer[:3]
+    if mode == "twocodes":
+        answer = f"It is {{answer}} or {{answer[:3] + shift(answer[3])}}."
 transcript = pathlib.Path.home() / ".claude/projects/p/s.jsonl"
 transcript.parent.mkdir(parents=True, exist_ok=True)
 events = [{{"type": "assistant", "message": {{"model": "claude-haiku-5-5"}}}}]
@@ -95,10 +219,18 @@ if "notebook.ipynb" in " ".join(args) and mode != "noedit":
 transcript.write_text("\\n".join(json.dumps(event) for event in events))
 if args[0] == "codex":
     assert args[args.index("--model") + 1] == "gpt-6.1-sol"
-    item = {{"type": "agent_message", "text": "Canberra"}}
+    item = {{"type": "agent_message", "text": answer}}
     print(json.dumps({{"type": "item.completed", "item": item}}))
 else:
-    print(json.dumps({{"type": "result", "is_error": False, "result": "Canberra"}}))
+    stop = "max_tokens" if counting and mode == "cutoff" else "end_turn"
+    result = {{"type": "result", "is_error": False, "result": answer, "stop_reason": stop}}
+    if counting and mode in ("nostop", "counterror"):
+        del result["stop_reason"]
+    print(json.dumps(result))
+    if (counting and mode == "counterror") or (
+        mode == "imageerror" and "4-digit code" in " ".join(args)
+    ):
+        print(json.dumps({{"type": "result", "is_error": True, "result": "The stream broke off."}}))
 """
 
 
@@ -123,6 +255,7 @@ def launch(monkeypatch, tmp_path, capsys, request):
         blocked_prompt: bool = False,
         version: str = "2.1.358",
         deferred_tool: bool = False,
+        login_env: bool = True,
     ):
         binaries = tmp_path / f"bin-{mode}"
         binaries.mkdir()
@@ -158,6 +291,13 @@ def launch(monkeypatch, tmp_path, capsys, request):
                 monkeypatch.setenv("STAGING_TEST_WORKSPACE", STAGING_WORKSPACE)
                 monkeypatch.setenv("DATABRICKS_CLIENT_ID", CLIENT_ID)
                 monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", CLIENT_SECRET)
+            monkeypatch.setattr(run.Gateway, "mint", lambda self: TOKEN)
+        for name, value in zip(run.login_secrets("UG_ANTHROPIC_MPS"), LOGIN_VALUES, strict=True):
+            if login_env:
+                monkeypatch.setenv(name, value)
+            else:
+                monkeypatch.delenv(name, raising=False)
+        if login_env:
             monkeypatch.setattr(run.Gateway, "mint", lambda self: TOKEN)
         monkeypatch.setattr(run.time, "sleep", waits.append)
         monkeypatch.setattr(
@@ -218,6 +358,889 @@ def test_codex_is_launched_and_graded_through_its_own_command(launch):
 
     assert code == 0
     assert row["status"] == "PASS" and row["harness"] == "codex"
+
+
+_tool_spec = importlib.util.spec_from_file_location(
+    "model_tests_tool_server", ROOT / "factory/model_tests/tool_server.py"
+)
+tool_server = importlib.util.module_from_spec(_tool_spec)
+_tool_spec.loader.exec_module(tool_server)
+
+
+@posix_only
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize("mode", ["works", "nonote", "stringnote"])
+def test_tool_call_passes_on_valid_calls_to_the_test_tools(launch, harness, mode):
+    code, [row], _, _ = launch(
+        mode, "gpt-6-1-sol" if harness == "codex" else "claude-haiku-5-5", harness=harness
+    )
+
+    assert code == 0 and row["status"] == "PASS"
+    [attempt] = row["tries"]["tool_call"]
+    assert attempt["test_tools"] == {"get_word": True, "record_result": True}
+
+
+@posix_only
+@pytest.mark.parametrize("mode", ["notools", "textonly", "badnote", "otherword"])
+def test_tool_call_fails_without_a_valid_call_to_each_test_tool(launch, mode):
+    code, [row], _, _ = launch(mode)
+
+    assert row["status"] == "PARTIAL" and row["checks"]["tool_call"] == "FAIL"
+    assert len(row["tries"]["tool_call"]) == run.ATTEMPTS
+    # Without the tools the later multi_turn check fails too, and the row keeps its error.
+    assert row["tries"]["tool_call"][-1]["error"] == run.TOOLS_UNUSED
+    called = mode in ("badnote", "otherword")
+    assert row["tries"]["tool_call"][0]["test_tools"] == {
+        "get_word": called,
+        "record_result": False,
+    }
+
+
+def test_the_test_tools_have_the_shapes_gateways_have_refused():
+    tools = {tool["name"]: tool["inputSchema"] for tool in tool_server.TOOLS}
+
+    assert tools["get_word"] == {"type": "object", "properties": {}}
+    record = tools["record_result"]
+    assert record["required"] == ["word"]
+    assert record["properties"]["note"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+    for name in ("get_word", "record_result"):
+        assert f"`{name}`" in run.TOOL_TASK
+    assert f"`{tool_server.CLUE_TOOL}`" in run.MULTI_TURN_TASK
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "valid"),
+    [
+        ("get_word", {}, True),
+        ("get_word", None, True),
+        ("get_word", {"x": 1}, False),
+        ("record_result", {"word": "w"}, True),
+        ("record_result", {"word": "w", "note": None}, True),
+        ("record_result", {"word": "w", "note": "n"}, True),
+        ("record_result", {"word": "w", "note": 5}, False),
+        ("record_result", {"note": "n"}, False),
+        ("record_result", {"word": "w", "extra": 1}, False),
+        ("record_result", "w", False),
+        ("get_image", {}, True),
+        ("get_image", {"x": 1}, False),
+        ("other_tool", {}, False),
+    ],
+)
+def test_the_test_server_logs_whether_each_call_fits_the_schema(tmp_path, tool, arguments, valid):
+    log = tmp_path / "log.jsonl"
+    image = tmp_path / "image.bin"
+    image.write_bytes(tool_server.mask(tool_server.image_png("4821"), bytes.fromhex("a5")))
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "x"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        },
+    ]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(run.TOOL_SERVER),
+            "serve",
+            "--word",
+            "kiwi",
+            "--log",
+            str(log),
+            "--image",
+            str(image),
+            "--image-key",
+            "a5",
+        ],
+        input="".join(json.dumps(one) + "\n" for one in messages),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [one["id"] for one in replies] == [1, 2, 3]
+    assert replies[0]["result"]["protocolVersion"] == "x"
+    assert [tool["name"] for tool in replies[1]["result"]["tools"]] == [
+        "get_word",
+        "record_result",
+        "next_clue",
+        "get_image",
+    ]
+    assert replies[2]["result"]["isError"] is not valid
+    if valid and tool == "get_word":
+        assert replies[2]["result"]["content"][0]["text"] == "kiwi"
+    [entry] = [json.loads(line) for line in log.read_text().splitlines()]
+    assert entry == {"tool": tool, "arguments": arguments, "valid": valid}
+
+
+def test_only_a_record_of_the_served_word_counts(tmp_path):
+    log = tmp_path / "log.jsonl"
+    calls = [
+        {"tool": "get_word", "arguments": {}, "valid": True},
+        {"tool": "record_result", "arguments": {"word": "other"}, "valid": True},
+        {"tool": "record_result", "arguments": {"word": "kiwi", "note": 5}, "valid": False},
+    ]
+    log.write_text("".join(json.dumps(one) + "\n" for one in calls) + "not json\n")
+
+    assert run.used_test_tools("kiwi", log) == {"get_word": True, "record_result": False}
+    assert run.used_test_tools("kiwi", tmp_path / "missing") == {
+        "get_word": False,
+        "record_result": False,
+    }
+
+
+@posix_only
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_multi_turn_passes_when_the_agent_walks_every_clue_to_the_token(launch, harness):
+    code, [row], _, _ = launch(
+        "works", "gpt-6-1-sol" if harness == "codex" else "claude-haiku-5-5", harness=harness
+    )
+
+    assert code == 0 and row["status"] == "PASS" and row["checks"]["multi_turn"] == "PASS"
+    [attempt] = row["tries"]["multi_turn"]
+    assert attempt["clue_hops"] == run.CLUE_HOPS
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("mode", "hops", "error"),
+    [
+        ("skipclue", 1, "The agent passed 1 of the 3 clues to next_clue."),
+        ("textonly", 0, "The agent passed 0 of the 3 clues to next_clue."),
+        (
+            "notoken",
+            3,
+            "The agent passed every clue to next_clue, but its final message didn't give the token.",
+        ),
+    ],
+)
+def test_multi_turn_fails_unless_every_clue_is_passed_on_and_the_token_given(
+    launch, mode, hops, error
+):
+    code, [row], _, _ = launch(mode)
+
+    assert row["checks"]["multi_turn"] == "FAIL" and row["status"] == "PARTIAL"
+    tries = row["tries"]["multi_turn"]
+    assert len(tries) == run.ATTEMPTS
+    assert {attempt["clue_hops"] for attempt in tries} == {hops}
+    assert tries[0]["error"] == error
+
+
+@posix_only
+@pytest.mark.parametrize(("harness", "reason"), [("claude", "end_turn"), ("codex", None)])
+def test_streaming_passes_when_the_final_message_counts_to_the_end(launch, harness, reason):
+    code, [row], _, _ = launch(
+        "works", "gpt-6-1-sol" if harness == "codex" else "claude-haiku-5-5", harness=harness
+    )
+
+    assert code == 0 and row["status"] == "PASS" and row["checks"]["streaming"] == "PASS"
+    # Codex reports no stop reason, so its answer alone is judged.
+    [attempt] = row["tries"]["streaming"]
+    assert attempt["stop_reason"] == reason
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("mode", "reason", "error"),
+    [
+        ("shortcount", "end_turn", "The final message counted from 1 to 150 of 300."),
+        (
+            "cutoff",
+            "max_tokens",
+            "The answer was whole, but the harness reported the stop reason 'max_tokens', not "
+            "'end_turn'.",
+        ),
+        (
+            "nostop",
+            None,
+            "The answer was whole, but the harness reported no stop reason, not 'end_turn'.",
+        ),
+    ],
+)
+def test_streaming_fails_on_a_cut_off_answer_or_an_abnormal_stop(launch, mode, reason, error):
+    code, [row], _, _ = launch(mode)
+
+    assert row["checks"]["streaming"] == "FAIL" and row["status"] == "PARTIAL"
+    tries = row["tries"]["streaming"]
+    assert len(tries) == run.ATTEMPTS
+    assert {attempt["stop_reason"] for attempt in tries} == {reason}
+    assert tries[0]["error"] == error
+
+
+@posix_only
+def test_streaming_keeps_the_error_a_whole_answer_ended_in(launch):
+    code, [row], _, _ = launch("counterror")
+
+    assert row["checks"]["streaming"] == "FAIL"
+    tries = row["tries"]["streaming"]
+    assert all("The stream broke off." in attempt["error"] for attempt in tries)
+    assert not any("The answer was whole" in attempt["error"] for attempt in tries)
+
+
+@pytest.mark.parametrize(
+    ("text", "count"),
+    [
+        ("Here are the numbers 1 to 300: " + " ".join(map(str, range(1, 301))), 300),
+        (", ".join(map(str, range(1, 301))), 300),
+        (" ".join(map(str, [*range(1, 40), *range(41, 301)])), 39),
+        ("1 2 3 1 2 3 4 5", 5),
+        ("Canberra", 0),
+    ],
+)
+def test_counted_to_finds_the_longest_run_from_one(text, count):
+    output = json.dumps({"type": "result", "is_error": False, "result": text})
+
+    assert run.counted_to(output, SPECS["claude"]["answers"]) == count
+
+
+def test_stop_reason_is_the_last_one_reported_or_none():
+    spec = {"stop": {"where": {"type": "step_finish"}, "reason": "part.reason", "normal": ["stop"]}}
+    steps = [
+        {"type": "step_finish", "part": {"reason": reason}} for reason in ("tool-calls", "length")
+    ]
+    output = "\n".join(["noise", *map(json.dumps, steps)])
+
+    assert run.stop_reason(output, spec) == "length" and not run.normal_stop(output, spec)
+    assert run.stop_reason(output, {}) is None
+    assert run.stop_reason('{"type": "text"}', spec) is None
+    # Only a harness with no stop rule passes without a reason.
+    assert not run.normal_stop('{"type": "text"}', spec) and run.normal_stop("", {})
+
+
+@posix_only
+def test_a_multi_turn_crash_keeps_the_agents_own_error(launch):
+    code, [row], _, _ = launch("crashclue")
+
+    assert row["checks"]["multi_turn"] == "FAIL"
+    tries = row["tries"]["multi_turn"]
+    assert {(attempt["kind"], attempt["clue_hops"]) for attempt in tries} == {("wrong result", 1)}
+    assert "the agent fell over mid-chain" in tries[0]["error"]
+    assert "clues to next_clue" not in tries[0]["error"]
+
+
+def test_pi_reports_multi_turn_as_untested(monkeypatch, tmp_path):
+    answer = pi_event(stopReason="stop", content=[{"type": "text", "text": "Canberra"}])
+    row, launches = launch_result(monkeypatch, tmp_path, "pi", (0, answer, ""))
+
+    assert row["checks"]["multi_turn"] == "NOT RUN" and row["tries"]["multi_turn"] == []
+    assert "multi_turn: not tested, it needs the test MCP server." in row["reason"]
+    assert not any("next_clue" in " ".join(argv) for argv in launches)
+
+
+def read_png(png: bytes) -> tuple[int, int, bytes]:
+    """Parse a PNG the standard way, checking each chunk's CRC: its size, and its gray pixels row
+    by row with each row's filter byte removed."""
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    chunks, position = {}, 8
+    while position < len(png):
+        (length,) = struct.unpack(">I", png[position : position + 4])
+        kind = png[position + 4 : position + 8]
+        data = png[position + 8 : position + 8 + length]
+        (crc,) = struct.unpack(">I", png[position + 8 + length : position + 12 + length])
+        assert zlib.crc32(kind + data) == crc
+        chunks[kind] = data
+        position += 12 + length
+    assert b"IEND" in chunks and chunks[b"IEND"] == b""
+    width, height, depth, color, _, _, _ = struct.unpack(">IIBBBBB", chunks[b"IHDR"])
+    assert (depth, color) == (8, 0)  # 8-bit grayscale
+    stride = width + 1
+    lines = zlib.decompress(chunks[b"IDAT"])
+    assert len(lines) == height * stride and all(lines[row * stride] == 0 for row in range(height))
+    return (
+        width,
+        height,
+        b"".join(lines[row * stride + 1 : (row + 1) * stride] for row in range(height)),
+    )
+
+
+# Each digit as a person sketches it on a 3 by 5 grid, in each of its common written forms. The
+# reader matches against these, not the server's own glyphs, so a picture that a reader can't
+# make out fails even if the server and the test agree on it. The grid is coarse: a mirrored 3
+# reads as 6 and a mirrored or upside-down 5 as 2, and 0, 8, a mirrored 1 and an upside-down 3
+# look the same turned over.
+DIGIT_FORMS = {
+    "0": [("###", "#.#", "#.#", "#.#", "###")],
+    "1": [(".#.", "##.", ".#.", ".#.", "###"), (".#.", "##.", ".#.", ".#.", ".#.")],
+    "2": [("###", "..#", "###", "#..", "###"), ("###", "#.#", "..#", ".#.", "###")],
+    "3": [("###", "..#", ".##", "..#", "###")],
+    "4": [("#.#", "#.#", "###", "..#", "..#"), (".##", ".##", "#.#", "###", "..#")],
+    "5": [("###", "#..", "###", "..#", "###")],
+    "6": [("###", "#..", "###", "#.#", "###")],
+    "7": [("###", "..#", "..#", ".#.", ".#.")],
+    "8": [("###", "#.#", "###", "#.#", "###")],
+    "9": [("###", "#.#", "###", "..#", "###")],
+}
+
+
+def read_digit(cells: list[float]) -> str:
+    """The digit whose sketch best matches a 3 by 5 grid of ink shares, or ``?`` when none fits
+    clearly better than the rest."""
+
+    def fit(form: tuple[str, ...]) -> float:
+        sketch = [float(mark == "#") for row in form for mark in row]
+        mean_ink, mean_mark = sum(cells) / len(cells), sum(sketch) / len(sketch)
+        ink = [share - mean_ink for share in cells]
+        mark = [one - mean_mark for one in sketch]
+        spread = math.sqrt(sum(one * one for one in ink) * sum(one * one for one in mark))
+        return sum(a * b for a, b in zip(ink, mark, strict=True)) / spread if spread else 0.0
+
+    ranked = sorted(((max(map(fit, forms)), digit) for digit, forms in DIGIT_FORMS.items()))
+    (second, _), (best, digit) = ranked[-2:]
+    return digit if best >= 0.65 and best - second >= 0.1 else "?"
+
+
+def read_code(png: bytes, digits: int) -> str:
+    """The digits a PNG shows, read left to right as black shapes on white paper, without the
+    server's glyphs. Each shape is cut into a 3 by 5 grid and matched by its ink. Digits must not
+    overlap side by side, since shapes are split at blank columns."""
+    width, height, pixels = read_png(png)
+
+    def ink(x: int, y: int) -> bool:
+        return pixels[y * width + x] < 128
+
+    # Any mark that isn't pure white counts, so soft edges stay with their shape and a tinted
+    # page reads as one shape.
+    def marked(x: int, y: int) -> bool:
+        return pixels[y * width + x] < 255
+
+    columns = [any(marked(x, y) for y in range(height)) for x in range(width)]
+    shapes: list[tuple[int, int, int, int]] = []
+    start = None
+    for x, inked in enumerate([*columns, False]):
+        if inked and start is None:
+            start = x
+        elif not inked and start is not None:
+            rows = [y for y in range(height) if any(marked(spot, y) for spot in range(start, x))]
+            shapes.append((start, x, rows[0], rows[-1] + 1))
+            start = None
+    assert len(shapes) == digits
+    # The digits stand on one line at one height, with paper all round.
+    assert max(top for *_, top, _ in shapes) - min(top for *_, top, _ in shapes) <= 4
+    assert max(bottom for *_, bottom in shapes) - min(bottom for *_, bottom in shapes) <= 4
+    assert all(
+        left >= 20 and right <= width - 20 and top >= 20 and bottom <= height - 20
+        for left, right, top, bottom in shapes
+    )
+    found = ""
+    for left, right, top, bottom in shapes:
+        across, down = right - left, bottom - top
+        if down < 10:
+            found += "?"
+            continue
+        cells = []
+        for row in range(5):
+            for column in range(3):
+                x0 = left + across * column // 3
+                y0 = top + down * row // 5
+                xs = range(x0, max(x0 + 1, left + across * (column + 1) // 3))
+                ys = range(y0, max(y0 + 1, top + down * (row + 1) // 5))
+                cells.append(sum(ink(x, y) for y in ys for x in xs) / (len(xs) * len(ys)))
+        found += read_digit(cells)
+    return found
+
+
+def mirrored(png: bytes, *, across: bool) -> bytes:
+    """The same picture turned over left to right (``across``) or top to bottom."""
+    width, height, pixels = read_png(png)
+    rows = [bytes(pixels[y * width : (y + 1) * width]) for y in range(height)]
+    turned = [row[::-1] for row in rows] if across else rows[::-1]
+    return tool_server._png_file(width, height, b"".join(b"\x00" + row for row in turned))
+
+
+@pytest.mark.parametrize("code", ["4821", "9876", "0123456789"])
+def test_get_image_draws_the_code_as_a_black_on_white_png(code):
+    png = tool_server.image_png(code)
+
+    assert read_code(png, len(code)) == code
+    assert tool_server.image_png("4822") != tool_server.image_png("4821")
+    # Black strokes with soft gray edges, not hard pixels: GPT models misread a blocky font.
+    _, _, pixels = read_png(png)
+    dark = sum(shade < 128 for shade in pixels)
+    assert pixels.count(0) > 0.5 * dark
+    assert sum(0 < shade < 255 for shade in pixels) > 0.05 * dark
+
+
+@pytest.mark.parametrize(
+    ("digit", "across"),
+    [*((digit, True) for digit in "24679"), *((digit, False) for digit in "124679")],
+)
+def test_a_digit_drawn_turned_over_reads_as_no_digit(digit, across):
+    png = mirrored(tool_server.image_png(digit), across=across)
+
+    assert read_code(png, 1) == "?"
+
+
+def test_the_masked_picture_hides_its_key():
+    key = bytes.fromhex("0f1e2d3c4b5a69780f1e2d3c4b5a6978")
+    png = tool_server.image_png("4821")
+    masked = tool_server.mask(png, key)
+
+    assert tool_server.mask(masked, key) == png
+    # A PNG's first 16 bytes are always the same. Masked with a repeated key, they'd give it back,
+    # and that key would unmask the whole file.
+    guess = bytes(byte ^ other for byte, other in zip(masked[:16], png[:16], strict=True))
+    assert bytes(byte ^ guess[index % 16] for index, byte in enumerate(masked)) != png
+
+
+def test_no_two_digits_look_alike():
+    def ink(digit):
+        return {
+            spot for spot, shade in enumerate(b"".join(tool_server.glyph(digit))) if shade < 128
+        }
+
+    # A digit drawn too close to another, say a 6 whose loop closes like a 0, would be misread by
+    # any model, so each pair differs in a good share of its ink.
+    for one, other in itertools.combinations("0123456789", 2):
+        assert len(ink(one) ^ ink(other)) > 0.3 * min(len(ink(one)), len(ink(other))), (one, other)
+
+
+def test_the_test_server_lists_and_answers_get_image(tmp_path):
+    log = tmp_path / "log.jsonl"
+    image = tmp_path / "image.bin"
+    key = "0f1e2d3c4b5a6978"
+    image.write_bytes(tool_server.mask(tool_server.image_png("4821"), bytes.fromhex(key)))
+    get_image = {"name": "get_image", "arguments": {}}
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "x"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": get_image},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": get_image},
+    ]
+    serve = [
+        sys.executable,
+        "-I",
+        str(run.TOOL_SERVER),
+        "serve",
+        "--word",
+        "kiwi",
+        "--log",
+        str(log),
+        "--image",
+        str(image),
+        "--image-key",
+        key,
+    ]
+
+    def replies(sent: list[dict], argv: list[str] = serve) -> list[dict]:
+        lines = "".join(json.dumps(one) + "\n" for one in sent)
+        result = subprocess.run(argv, input=lines, capture_output=True, text=True, check=True)
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    one_call = messages[:1] + messages[2:3]
+    # The file on disk isn't a picture the agent could open instead of calling the tool, and
+    # without the right key there's no picture to serve.
+    assert not image.read_bytes().startswith(tool_server.PNG_SIGNATURE)
+    [*_, wrong] = replies(one_call, [*serve[:-1], "00"])
+    assert wrong["result"]["isError"] is True and image.exists()
+    first = replies(messages)
+    [listed] = [tool for tool in first[1]["result"]["tools"] if tool["name"] == "get_image"]
+    assert listed["inputSchema"] == {"type": "object", "properties": {}}
+    assert listed["annotations"]["readOnlyHint"] is True
+    for answer in first[2:]:
+        [picture] = answer["result"]["content"]
+        assert answer["result"]["isError"] is False
+        assert picture["type"] == "image" and picture["mimeType"] == "image/png"
+        assert read_code(base64.b64decode(picture["data"]), 4) == "4821"
+    # Once a call is answered the file is gone, so a server started after that has no picture.
+    assert not image.exists()
+    [*_, late] = replies(one_call)
+    assert late["result"]["isError"] is True
+    assert run.image_calls(log) == 2 and run.rejected_image_calls(log) == 2
+    assert f"`{tool_server.IMAGE_TOOL}`" in run.IMAGE_TASK
+
+
+def test_rejected_image_calls_counts_get_image_calls_the_server_refused(tmp_path):
+    log = tmp_path / "log.jsonl"
+    calls = [
+        {"tool": "get_image", "arguments": {}, "valid": True},
+        {"tool": "get_image", "arguments": {}, "valid": False},
+        {"tool": "get_word", "arguments": {"x": 1}, "valid": False},
+    ]
+    # The last line was cut off mid-write, as when a server is killed.
+    log.write_text("".join(json.dumps(one) + "\n" for one in calls) + '{"tool": "get_im')
+
+    assert run.rejected_image_calls(log) == 1
+    assert run.rejected_image_calls(tmp_path / "missing.jsonl") == 0
+
+
+def test_image_calls_counts_only_valid_get_image_calls(tmp_path):
+    log = tmp_path / "log.jsonl"
+    calls = [
+        {"tool": "get_image", "arguments": {}, "valid": True},
+        {"tool": "get_image", "arguments": {"x": 1}, "valid": False},
+        {"tool": "get_word", "arguments": {}, "valid": True},
+    ]
+    log.write_text("".join(json.dumps(one) + "\n" for one in calls))
+
+    assert run.image_calls(log) == 1
+    assert run.image_calls(tmp_path / "missing") == 0
+
+
+@posix_only
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_image_tool_result_passes_when_the_agent_reads_the_code(launch, harness):
+    code, [row], _, _ = launch(
+        "works", "gpt-6-1-sol" if harness == "codex" else "claude-haiku-5-5", harness=harness
+    )
+
+    assert code == 0 and row["status"] == "PASS"
+    assert row["checks"]["image_tool_result"] == "PASS"
+    [attempt] = row["tries"]["image_tool_result"]
+    assert attempt["image_calls"] == 1
+    assert re.fullmatch(r"\d{4}", attempt["image_read"]) and "digit off" not in row["reason"]
+
+
+@posix_only
+def test_image_tool_result_passes_one_digit_off_and_says_what_it_read(launch):
+    code, [row], _, _ = launch("nearcode")
+
+    assert code == 0 and row["status"] == "PASS"
+    assert row["checks"]["image_tool_result"] == "PASS"
+    [attempt] = row["tries"]["image_tool_result"]
+    note = re.fullmatch(
+        r"image_tool_result: read (\d{4}) for (\d{4}) \(1 digit off\)\.", attempt["note"]
+    )
+    assert note and note[1] == attempt["image_read"] and note[1] != note[2]
+    assert attempt["note"] in row["reason"]
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("mode", "calls", "error"),
+    [
+        ("noimage", 0, re.escape("The agent didn't call get_image.")),
+        ("nearnoimage", 0, re.escape("The agent didn't call get_image.")),
+        (
+            "refusedimage",
+            0,
+            r"The agent called get_image 1 time\(s\), but the test server refused each call.*",
+        ),
+        (
+            "wrongcode",
+            1,
+            r"The agent called get_image, but its final message didn't give the code \d{4}: '\d{4}'",
+        ),
+        (
+            "twocodes",
+            1,
+            r"The agent called get_image, but its final message gave 2 codes, not one: "
+            r"'It is \d{4} or \d{4}\.'",
+        ),
+        (
+            "shortcode",
+            1,
+            r"The agent called get_image, but its final message didn't give the code \d{4}: '\d{3}'",
+        ),
+    ],
+)
+def test_image_tool_result_fails_without_a_call_or_the_drawn_code(launch, mode, calls, error):
+    code, [row], _, _ = launch(mode)
+
+    assert row["checks"]["image_tool_result"] == "FAIL" and row["status"] == "PARTIAL"
+    tries = row["tries"]["image_tool_result"]
+    assert len(tries) == run.ATTEMPTS
+    assert {attempt["image_calls"] for attempt in tries} == {calls}
+    assert re.fullmatch(error, tries[0]["error"])
+
+
+@posix_only
+def test_image_tool_result_passes_when_the_harness_starts_the_server_twice(launch):
+    code, [row], _, _ = launch("twostarts")
+
+    assert row["checks"]["image_tool_result"] == "PASS"
+    [attempt] = row["tries"]["image_tool_result"]
+    # One call to each process, and the second, after the first served the picture and went,
+    # still had it.
+    assert attempt["image_calls"] == 2
+
+
+@posix_only
+def test_image_tool_result_keeps_the_error_its_turn_ended_in(launch):
+    code, [row], _, _ = launch("imageerror")
+
+    assert row["checks"]["image_tool_result"] == "FAIL"
+    tries = row["tries"]["image_tool_result"]
+    assert all("The stream broke off." in attempt["error"] for attempt in tries)
+    assert not any("didn't give the code" in attempt["error"] for attempt in tries)
+
+
+@posix_only
+@pytest.mark.parametrize("listed", [True, False])
+def test_only_a_model_listed_as_text_only_skips_image_tool_result(launch, monkeypatch, listed):
+    # The stub model never calls get_image, as a text-only model would fail it.
+    listing = {(None, "claude-haiku-5-5")} if listed else set()
+    monkeypatch.setattr(run, "NO_IMAGE_INPUT", frozenset(listing))
+    code, [row], _, _ = launch("noimage")
+
+    if listed:
+        assert row["checks"]["image_tool_result"] == "NOT RUN" and row["status"] == "PASS"
+        assert row["tries"]["image_tool_result"] == []
+        assert "image_tool_result: not tested, the model takes no image input." in row["reason"]
+    else:
+        assert row["checks"]["image_tool_result"] == "FAIL" and row["status"] == "PARTIAL"
+
+
+def test_the_text_only_list_matches_only_exact_names_and_routes(monkeypatch):
+    listing = {(None, "gpt-oss-20b"), ("bedrock_runtime", "openai.gpt-oss-20b-1:0")}
+    monkeypatch.setattr(run, "NO_IMAGE_INPUT", frozenset(listing))
+    route = run.External(
+        "bedrock_runtime", "main.x.y", "openai.gpt-oss-20b-1:0", "chat_completions"
+    )
+
+    assert run.takes_no_image("gpt-oss-20b", None)
+    assert not run.takes_no_image("gpt-oss-20b-vision", None)
+    assert run.takes_no_image(route.model, route)
+    # A system.ai name doesn't cover an external route, nor one provider's ID another's.
+    assert not run.takes_no_image("gpt-oss-20b", run.External("openai", "s", "gpt-oss-20b", "x"))
+    other = run.External("bedrock_mantle", "main.x.y", "openai.gpt-oss-20b-1:0", "chat_completions")
+    assert not run.takes_no_image(other.model, other)
+
+
+@posix_only
+@pytest.mark.parametrize("on_the_list", [True, False], ids=["listed-route", "unlisted-route"])
+def test_a_listed_external_route_skips_image_tool_result_in_the_run_and_status(
+    listed, launch, monkeypatch, on_the_list
+):
+    # The stub model never calls get_image, as a text-only model would fail it.
+    monkeypatch.setattr(run, "unlisted_provider_names", lambda gateway: set())
+    route = {(HAIKU.provider, HAIKU.model)} if on_the_list else set()
+    monkeypatch.setattr(run, "NO_IMAGE_INPUT", frozenset({(None, HAIKU.model), *route}))
+    code, [row], _, _ = launch("noimage", provider="anthropic")
+
+    assert row["provider_service"] == HAIKU.service
+    if on_the_list:
+        assert row["checks"]["image_tool_result"] == "NOT RUN" and row["status"] == "PASS"
+        assert row["tries"]["image_tool_result"] == []
+        assert "image_tool_result: not tested, the model takes no image input." in row["reason"]
+    else:
+        # The same name listed for system.ai doesn't cover a route nobody listed: it still runs.
+        assert row["checks"]["image_tool_result"] == "FAIL" and row["status"] == "PARTIAL"
+
+
+def test_every_text_only_model_cites_its_documentation():
+    path = run.HERE / "image_input.json"
+    entries = json.loads(path.read_text(encoding="utf-8"))["no_image_input"]
+
+    keys = [(entry.get("provider"), entry["model"]) for entry in entries]
+    assert len(set(keys)) == len(keys) and frozenset(keys) == run.NO_IMAGE_INPUT
+    routes = {(one.provider, one.model) for one in run.EXTERNAL_MODELS}
+    for entry in entries:
+        if "provider" in entry:
+            # An external route names its provider's exact model ID, as providers.json lists it.
+            assert set(entry) - {"reason"} == {"provider", "model", "source"}
+            assert (entry["provider"], entry["model"]) in routes, entry
+            assert re.fullmatch(r"https://docs\.aws\.amazon\.com/bedrock/\S+", entry["source"]), (
+                entry
+            )
+        else:
+            assert set(entry) - {"reason"} == {"model", "source"}
+            assert re.fullmatch(r"[a-z0-9][a-z0-9-]*", entry["model"]), entry
+            assert re.fullmatch(r"https://docs\.databricks\.com/\S+#\S+", entry["source"]), entry
+        if "reason" in entry:
+            # It ends the row's sentence, which adds its own period.
+            assert entry["reason"].strip() and not entry["reason"].endswith("."), entry
+
+
+def test_a_text_only_entry_can_give_its_own_reason(monkeypatch):
+    own = "the model won't take an image in a tool result"
+    monkeypatch.setattr(run, "NO_IMAGE_REASONS", {(None, "grok-4-6"): own})
+
+    assert run.no_image_reason("grok-4-6", None) == f"image_tool_result: not tested, {own}."
+    assert run.no_image_reason("gpt-oss-20b", None) == run.NO_IMAGE_REASON
+    # The reason belongs to its exact key, so the same name on a provider route doesn't get it.
+    route = run.External("openai", "s", "grok-4-6", "x")
+    assert run.no_image_reason("grok-4-6", route) == run.NO_IMAGE_REASON
+
+
+@pytest.mark.parametrize(
+    ("said", "read"),
+    [
+        ("The code is 9446.", "9446"),
+        ("The code is 7446.", "7446"),
+        ("The code is 7456.", None),
+        ("The code is 944.", None),
+        ("The code is 94460.", None),
+        # A list of guesses is no answer, even with the code in it.
+        ("It is 9446 or 7446.", None),
+        ("The code is 9446, not 1234.", None),
+        ("9446. The code is 9446.", "9446"),
+        ("  9446\n", "9446"),
+        ("", None),
+    ],
+)
+def test_code_read_takes_one_code_exact_or_one_digit_off(said, read):
+    output = json.dumps({"type": "result", "is_error": False, "result": said}) if said else ""
+
+    assert run.code_read(output, SPECS["claude"]["answers"], "9446") == read
+
+
+@posix_only
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_the_code_is_nowhere_the_agent_can_read_but_the_picture(launch, monkeypatch, harness):
+    # A fixed code, so it can't collide with a date or port in the files by chance.
+    monkeypatch.setattr(run.random, "randint", lambda low, high: 7193)
+    code, [row], _, binaries = launch(
+        "works", "gpt-6-1-sol" if harness == "codex" else "claude-haiku-5-5", harness=harness
+    )
+
+    assert row["checks"]["image_tool_result"] == "PASS"
+    seen = json.loads((binaries / "image.json").read_text())
+    # The stub read the code from the picture; the launch, its config and its files must not hold
+    # it. Hex runs are skipped, since a random id can hold any four digits.
+    alone = re.compile(rf"(?<![0-9a-f]){seen['drawn']}(?![0-9a-f])")
+    visible = [*seen["args"], *seen["env"].values(), *seen["files"], *seen["files"].values()]
+    assert seen["drawn"] == "7193"
+    assert [text for text in visible if alone.search(text)] == []
+    [server] = [
+        json.loads(text) for path, text in seen["files"].items() if path.endswith(".stub-mcp.json")
+    ]
+    # The picture went once the call was answered, so the agent can't decode it after the fact.
+    assert "--image-key" in server and seen["image_left"] is False
+
+
+def test_pi_reports_image_tool_result_as_untested(monkeypatch, tmp_path):
+    answer = pi_event(stopReason="stop", content=[{"type": "text", "text": "Canberra"}])
+    row, launches = launch_result(monkeypatch, tmp_path, "pi", (0, answer, ""))
+
+    assert row["checks"]["image_tool_result"] == "NOT RUN"
+    assert row["tries"]["image_tool_result"] == []
+    assert "image_tool_result: not tested, it needs the test MCP server." in row["reason"]
+    assert not any("get_image" in " ".join(argv) for argv in launches)
+
+
+def test_each_clue_leads_to_the_next_and_the_last_to_the_token(tmp_path):
+    log = tmp_path / "log.jsonl"
+    clues = ["clue-a", "clue-b", "clue-c", "token-d"]
+    asked = ["clue-a", "clue-c", "clue-b", "clue-c", "token-d", "clue-x"]
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "x"}},
+        *(
+            {
+                "jsonrpc": "2.0",
+                "id": number,
+                "method": "tools/call",
+                "params": {"name": "next_clue", "arguments": {"clue": clue}},
+            }
+            for number, clue in enumerate(asked, start=2)
+        ),
+    ]
+    command = [sys.executable, "-I", str(run.TOOL_SERVER), "serve", "--word", "kiwi"]
+    result = subprocess.run(
+        [*command, "--log", str(log), "--clues", ",".join(clues)],
+        input="".join(json.dumps(one) + "\n" for one in messages),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    replies = [json.loads(line)["result"] for line in result.stdout.splitlines()][1:]
+    texts = [reply["content"][0]["text"] for reply in replies]
+    assert [reply["isError"] for reply in replies] == [False] * 4 + [True] * 2
+    assert texts[:3] == [
+        "The next clue is clue-b.",
+        "The token is token-d.",
+        "The next clue is clue-c.",
+    ]
+    assert [entry["hop"] for entry in map(json.loads, log.read_text().splitlines())] == [
+        0,
+        2,
+        1,
+        2,
+        None,
+        None,
+    ]
+    # The token and a made-up clue aren't clues the server handed out.
+    assert run.clue_hops(log) == run.CLUE_HOPS
+
+
+def test_clue_hops_counts_distinct_valid_hops(tmp_path):
+    log = tmp_path / "log.jsonl"
+    calls = [
+        {"tool": "next_clue", "arguments": {"clue": "a"}, "valid": True, "hop": 0},
+        {"tool": "next_clue", "arguments": {"clue": "a"}, "valid": True, "hop": 0},
+        {"tool": "next_clue", "arguments": {"clue": "z"}, "valid": False, "hop": None},
+        {"tool": "get_word", "arguments": {}, "valid": True},
+    ]
+    log.write_text("".join(json.dumps(one) + "\n" for one in calls))
+
+    assert run.clue_hops(log) == 1
+    assert run.clue_hops(tmp_path / "missing") == 0
+
+
+def test_every_new_test_server_hands_out_fresh_clues(tmp_path):
+    one, two = run.TestServer.new(tmp_path / "a"), run.TestServer.new(tmp_path / "b")
+
+    assert len(one.clues) == run.CLUE_HOPS + 1 and one.token == one.clues[-1]
+    assert not set(one.clues) & set(two.clues)
+    assert one.argv()[-2:] == ["--clues", ",".join(one.clues)]
+
+
+def test_every_new_test_server_draws_a_fresh_four_digit_code(tmp_path):
+    servers = [run.TestServer.new(tmp_path / "log") for _ in range(20)]
+
+    assert all(re.fullmatch(r"[1-9]\d{3}", server.code) for server in servers)
+    assert len({server.code for server in servers}) > 1
+    # The server gets the picture, never the code: its arguments are in the agent's config.
+    argv = servers[0].argv()
+    alone = re.compile(rf"(?<![0-9a-f]){servers[0].code}(?![0-9a-f])")
+    assert "--code" not in argv and not any(alone.search(part) for part in argv)
+    image = Path(argv[argv.index("--image") + 1])
+    key = argv[argv.index("--image-key") + 1]
+    assert image == servers[0].image and image.parent == tmp_path and key == servers[0].key
+    assert not image.read_bytes().startswith(tool_server.PNG_SIGNATURE)
+    png = tool_server.mask(image.read_bytes(), bytes.fromhex(key))
+    assert read_code(png, 4) == servers[0].code
+    assert len({server.key for server in servers}) == len(servers)
+
+
+def test_every_harness_ug_can_add_an_mcp_server_to_gets_the_test_tools():
+    def writable(harness):
+        module = importlib.import_module(f"ucode.agents.{harness}")
+        return harness in ("claude", "codex") or hasattr(module, "write_mcp_server_config")
+
+    expected = {harness for harness in run.HARNESSES if writable(harness)}
+
+    assert {harness for harness in run.HARNESSES if SPECS[harness].get("tool_server")} == expected
+    assert "pi" not in expected
+    allowed = SPECS["claude"]["command"][SPECS["claude"]["command"].index("--allowedTools") + 1]
+    for tool in tool_server.TOOLS:
+        assert f"mcp__{tool_server.NAME}__{tool['name']}" in allowed.split(",")
+
+
+@posix_only
+@pytest.mark.parametrize("harness", ["opencode", "kilo", "copilot", "antigravity"])
+def test_the_test_server_is_added_through_ugs_own_config_writer(tmp_path, harness):
+    home = tmp_path / "home"
+    home.mkdir()
+    server = [sys.executable, "-I", str(run.TOOL_SERVER), "serve", "--word", "kiwi", "--log", "x"]
+    environment = {"HOME": str(home), "PATH": os.environ["PATH"], "UG_SKIP_OS_SETTINGS": "1"}
+    subprocess.run(
+        [sys.executable, str(run.TOOL_SERVER), "register", harness, "--", *server],
+        env=environment,
+        check=True,
+        capture_output=True,
+    )
+
+    written = [
+        path
+        for path in home.rglob("*")
+        if path.is_file() and str(run.TOOL_SERVER) in path.read_text()
+    ]
+    assert written, f"no {harness} config names the test server"
+    assert tool_server.NAME in written[0].read_text()
+
+
+def test_pi_says_its_tool_call_sent_no_mcp_tools(monkeypatch, tmp_path):
+    answer = pi_event(stopReason="stop", content=[{"type": "text", "text": "Canberra"}])
+    row, launches = launch_result(monkeypatch, tmp_path, "pi", (0, answer, ""))
+
+    assert "tool_call sent no MCP tools: ug can't add an MCP server to pi." in row["reason"]
+    assert not any("record_result" in " ".join(argv) for argv in launches)
 
 
 @posix_only
@@ -490,7 +1513,7 @@ def test_summary_keeps_a_multi_line_error_in_one_table_cell():
     row = {"model": "m", "status": "NOT RUN", "checks": checks, "reason": "one\ntwo | three"}
 
     assert run.summary([row]).splitlines()[2:] == [
-        r"| m | NOT RUN | NOT RUN | NOT RUN | one two \| three |"
+        r"| m | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | one two \| three |"
     ]
 
 
@@ -770,7 +1793,7 @@ def stub_launches(monkeypatch, result):
     launches = []
 
     def command(argv, *_args):
-        if argv[1] == "configure":
+        if argv[1] == "configure" or argv[2:3] == ["register"]:
             return 0, "", ""
         launches.append(argv)
         return result
@@ -1807,19 +2830,67 @@ def test_a_prod_gateway_ignores_client_credentials(monkeypatch, tmp_path):
     assert endpoint.requests == [] and gateway.token == TOKEN
 
 
+LOGIN_ENVIRON = dict(zip(run.login_secrets("UG_ANTHROPIC_MPS"), LOGIN_VALUES, strict=True))
+
+
+@pytest.mark.parametrize("target", ["prod", "staging"])
+def test_a_login_gateway_mints_from_its_own_client_credentials(monkeypatch, tmp_path, target):
+    endpoint = TokenEndpoint(monkeypatch)
+    environ = {
+        **STAGING_ENVIRON,
+        "UCODE_TEST_WORKSPACE": WORKSPACE,
+        "DATABRICKS_BEARER": TOKEN,
+        **LOGIN_ENVIRON,
+    }
+    headers = {"x-databricks-traffic-id": "testenv://liteswap/my-swap"}
+
+    gateway = run.Gateway(environ, tmp_path / "token", target, headers, login="UG_ANTHROPIC_MPS")
+
+    [request] = endpoint.requests
+    assert request.full_url == f"{LOGIN_URL}/oidc/v1/token"
+    assert (
+        request.get_header("Authorization")
+        == "Basic " + base64.b64encode(b"my-login-client-id:my-login-client-secret").decode()
+    )
+    assert gateway.workspace == LOGIN_URL and gateway.token == "minted-1"
+    assert gateway.headers == headers
+    assert (tmp_path / "token").read_text() == "minted-1"
+
+
+@pytest.mark.parametrize("missing", run.login_secrets("UG_ANTHROPIC_MPS"))
+def test_a_missing_login_secret_is_named_without_its_value(tmp_path, missing):
+    environ = {**LOGIN_ENVIRON, missing: ""}
+
+    with pytest.raises(run.SetupError) as error:
+        run.Gateway(environ, tmp_path / "token", login="UG_ANTHROPIC_MPS")
+
+    message = str(error.value)
+    assert f"{missing}=false" in message
+    for name in run.login_secrets("UG_ANTHROPIC_MPS"):
+        if name != missing:
+            assert f"{name}=true" in message
+    assert not any(value in message for value in LOGIN_VALUES)
+
+
 def test_workflows_give_each_target_only_its_own_secrets():
     workflow = (ROOT / ".github/workflows/model-compatibility.yml").read_text()
 
+    # An anthropic run logs in only with its service's own login, so it gets neither target's.
+    ordinary = "inputs.provider != 'anthropic' && inputs.target"
     for secret in ("UCODE_TEST_WORKSPACE", "DATABRICKS_BEARER"):
-        assert (
-            f"{secret}: ${{{{ inputs.target != 'staging' && secrets.{secret} || '' }}}}" in workflow
-        )
+        assert f"{secret}: ${{{{ {ordinary} != 'staging' && secrets.{secret} || '' }}}}" in workflow
     for name, source in (
         ("STAGING_TEST_WORKSPACE", "secrets.STAGING_TEST_WORKSPACE"),
         ("DATABRICKS_CLIENT_ID", "secrets.STAGING_CLIENT_ID"),
         ("DATABRICKS_CLIENT_SECRET", "secrets.STAGING_CLIENT_SECRET"),
     ):
-        assert f"{name}: ${{{{ inputs.target == 'staging' && {source} || '' }}}}" in workflow
+        assert f"{name}: ${{{{ {ordinary} == 'staging' && {source} || '' }}}}" in workflow
+    step = workflow.split("      - name: Test the models\n", 1)[1].split("        run: |\n", 1)[0]
+    for line in step.splitlines():
+        if "secrets." in line:
+            login = line.strip().startswith("UG_ANTHROPIC_MPS_")
+            assert ("inputs.provider == 'anthropic'" in line) == login, line
+            assert ("inputs.provider != 'anthropic'" in line) != login, line
     # Actions prints variables in the logs, which anyone can read, so the workspace and client id
     # are secrets too.
     assert "vars." not in workflow
@@ -1847,9 +2918,11 @@ def test_workflows_give_each_target_only_its_own_secrets():
 def test_runs_of_one_harness_queue_without_cancelling_each_other():
     workflow = (ROOT / ".github/workflows/model-compatibility.yml").read_text()
 
-    # Staging has its own rate limits, so a staging run needn't wait behind the daily prod round.
+    # Staging and the Anthropic service's workspace have their own rate limits, so their runs
+    # needn't wait behind the daily prod round.
     assert (
-        "group: model-compatibility-${{ inputs.harness }}-${{ inputs.target || 'prod' }}\n"
+        "group: model-compatibility-${{ inputs.harness }}-"
+        "${{ inputs.provider == 'anthropic' && 'anthropic-mps' || inputs.target || 'prod' }}\n"
         "      queue: max\n"
     ) in workflow
     assert "cancel-in-progress: true" not in workflow
@@ -1878,7 +2951,8 @@ def test_shared_job_uploads_results_even_after_a_failure():
 
     assert "if: ${{ !cancelled() }}" in upload
     assert (
-        "name: ${{ inputs.harness }}-${{ inputs.provider != 'databricks' && 'external-' || '' }}"
+        "name: ${{ inputs.harness }}-${{ inputs.provider == 'location' && 'location-' || "
+        "inputs.provider != 'databricks' && 'external-' || '' }}"
         "${{ inputs.target == 'staging' && 'staging-' || '' }}model-compatibility\n"
     ) in upload
     assert set(re.findall(r"secrets\.(\w+)", workflow)) == {
@@ -1887,7 +2961,37 @@ def test_shared_job_uploads_results_even_after_a_failure():
         "STAGING_TEST_WORKSPACE",
         "STAGING_CLIENT_ID",
         "STAGING_CLIENT_SECRET",
+        "UG_ANTHROPIC_MPS_CLIENT_SECRET",
     }
+
+
+def test_anthropic_mps_login_reaches_only_the_anthropic_provider():
+    shared = (ROOT / ".github/workflows/model-compatibility.yml").read_text(encoding="utf-8")
+    secret = "UG_ANTHROPIC_MPS_CLIENT_SECRET"
+    assert f"      {secret}:\n        required: false\n" in shared
+    assert (
+        f"          {secret}: ${{{{ inputs.provider == 'anthropic' && secrets.{secret} || '' }}}}\n"
+        in shared
+    )
+    # The workspace and client id are integration's `anthropic-mps` constants, not secrets.
+    integration = (ROOT / ".github/workflows/integration.yml").read_text(encoding="utf-8")
+    lane = integration.split("\n  anthropic-mps:\n", 1)[1].split("\n    steps:\n", 1)[0]
+    workspace = re.search(r"UCODE_TEST_WORKSPACE: (\S+)", lane)[1]
+    client_id = re.search(r"DATABRICKS_CLIENT_ID: (\S+)", lane)[1]
+    for name, value in (("WORKSPACE", workspace), ("CLIENT_ID", client_id)):
+        assert (
+            f"          UG_ANTHROPIC_MPS_{name}: "
+            f"${{{{ inputs.provider == 'anthropic' && '{value}' || '' }}}}\n"
+        ) in shared, name
+
+    callers = [
+        path
+        for path in sorted((ROOT / ".github/workflows").glob("*-model-compatibility.yml"))
+        if "uses: ./.github/workflows/model-compatibility.yml" in path.read_text(encoding="utf-8")
+    ]
+    assert len(callers) == len(run.PROVIDER_HARNESSES)
+    for path in callers:
+        assert f"      {secret}: ${{{{ secrets.{secret} }}}}\n" in path.read_text(encoding="utf-8")
 
 
 # Made-up entries, so that changing providers.json never breaks these tests.
@@ -1897,14 +3001,23 @@ GLM_MANTLE = run.External("bedrock_mantle", "main.ucode.test_mantle", GLM.model,
 FLASH = run.External(
     "gemini_enterprise", "main.ucode.test_gemini", "gemini-3.8-flash", "generate_content"
 )
-HAIKU = run.External("anthropic", "main.ucode.test_anthropic", "claude-haiku-5-5", "messages")
+HAIKU = run.External(
+    "anthropic",
+    "main.ucode.test_anthropic",
+    "claude-haiku-5-5",
+    "messages",
+    login="UG_ANTHROPIC_MPS",
+)
 OTHER = run.External("azure_openai", "main.ucode.test_azure", "gpt-4.1", "chat_completions")
 SERVICE = f"Model provider service '{LUNA.service}'"
 
 
 @pytest.fixture
 def listed(monkeypatch):
-    monkeypatch.setattr(run, "EXTERNAL_MODELS", [LUNA, GLM, GLM_MANTLE, FLASH, HAIKU])
+    models = [LUNA, GLM, GLM_MANTLE, FLASH, HAIKU]
+    monkeypatch.setattr(run, "EXTERNAL_MODELS", models)
+    # `--provider` offers only providers.json's providers, which these made-up ones needn't match.
+    monkeypatch.setattr(run, "PROVIDERS", tuple(dict.fromkeys(one.provider for one in models)))
 
 
 ANSWERED = {
@@ -1974,32 +3087,39 @@ def test_a_listed_harness_calls_each_model_on_its_listed_api(
     assert headers["Databricks-Model-Provider-Service"] == external.service
 
 
+# Claude Code can't route to a Gemini Enterprise service, so the gateway's refusal of Messages
+# doesn't skip the launch, and ug's own refusal is the one shown.
+FLASH_SERVICE = f"Model provider service '{FLASH.service}'"
+
+
 @pytest.mark.parametrize(
-    ("harness", "refusal"),
+    ("harness", "external", "refusal"),
     [
         (
             "claude",
-            f"{SERVICE} is a 'openai' provider,\nwhich claude can't route to (supported: x).",
+            FLASH,
+            f"{FLASH_SERVICE} is a 'gemini_enterprise' provider,\nwhich claude can't route to"
+            " (supported: x).",
         ),
-        ("claude", f"{SERVICE} exposes no compatible\nmodels for claude."),
-        ("claude", f"{SERVICE} has no models Claude Code\ncan use."),
-        ("copilot", SPECS["copilot"]["not_offered"].replace("{model}", LUNA.model)),
+        ("claude", FLASH, f"{FLASH_SERVICE} exposes no compatible\nmodels for claude."),
+        ("claude", FLASH, f"{FLASH_SERVICE} has no models Claude Code\ncan use."),
+        ("copilot", LUNA, SPECS["copilot"]["not_offered"].replace("{model}", LUNA.model)),
     ],
 )
 def test_ugs_refusal_of_a_provider_is_quoted_and_not_retried(
-    listed, monkeypatch, tmp_path, harness, refusal
+    listed, monkeypatch, tmp_path, harness, external, refusal
 ):
     def reply(path):
         # A refused API alone would skip the harness; ug's own refusal must still be shown.
         return (400, "no") if path.endswith("/messages") else answer_by_path(path)
 
     row, launches, _ = external_result(
-        monkeypatch, tmp_path, harness, LUNA, (1, "", f"ERROR {refusal}"), reply
+        monkeypatch, tmp_path, harness, external, (1, "", f"ERROR {refusal}"), reply
     )
 
     assert row["status"] == "NOT SUPPORTED" and row["suspected_layer"] == "ug"
     assert row["api"] is None and len(launches) == 1
-    assert {check["api"] for check in row["direct_checks"]} >= {"responses"}
+    assert {check["api"] for check in row["direct_checks"]} >= {external.api}
     assert row["error_excerpt"] == " ".join(refusal.split())
 
 
@@ -2239,10 +3359,67 @@ def test_an_external_run_writes_its_own_results(listed, launch, monkeypatch, tmp
 
     assert code == 0 and [row["status"] for row in rows] == ["PASS"]
     assert rows[0]["provider_service"] == HAIKU.service and rows[0]["model"] == HAIKU.model
+    # A login's rows say their workspace, which is staging whatever the run's target.
+    assert rows[0]["workspace"] == run.LOGIN_WORKSPACE and rows[0]["target"] == "staging"
     names = sorted(path.name for path in (tmp_path / "out").glob("*.json"))
     assert names[0].startswith("claude-external-2") and names[1] == "claude-external-summary.json"
     summary = json.loads((tmp_path / "out" / names[1]).read_text())
     assert (summary["provider"], summary["discovered"], summary["tested"]) == ("anthropic", 1, 1)
+    assert (summary["workspace"], summary["target"]) == (run.LOGIN_WORKSPACE, "staging")
+
+
+def test_a_login_run_without_its_secrets_is_a_setup_error(listed, launch, monkeypatch):
+    monkeypatch.setattr(run, "unlisted_provider_names", lambda gateway: set())
+    code, rows, public, _ = launch("good", provider="anthropic", login_env=False)
+
+    assert code == 3 and rows == []
+    assert (
+        "UG_ANTHROPIC_MPS_WORKSPACE=false, UG_ANTHROPIC_MPS_CLIENT_ID=false, "
+        "UG_ANTHROPIC_MPS_CLIENT_SECRET=false" in public
+    )
+    assert TOKEN not in public and LOGIN_URL not in public
+
+
+@posix_only
+def test_a_login_workspace_needs_no_public_chat_model(listed, launch, monkeypatch):
+    # Its models are the listed ones, so a public system.ai name isn't required there.
+    monkeypatch.setattr(run, "unlisted_provider_names", lambda gateway: set())
+    code, rows, _, _ = launch(
+        "good", provider="anthropic", live=[("claude-haiku-4-5-20251001", CHAT)]
+    )
+
+    assert code == 0 and [row["status"] for row in rows] == ["PASS"]
+
+
+def test_a_login_run_sets_up_its_agents_on_the_login_workspace_only(monkeypatch, tmp_path):
+    TokenEndpoint(monkeypatch)
+    environ = {
+        **STAGING_ENVIRON,
+        "UCODE_TEST_WORKSPACE": WORKSPACE,
+        "DATABRICKS_BEARER": TOKEN,
+        **LOGIN_ENVIRON,
+    }
+    gateway = run.Gateway(environ, tmp_path / "token", login="UG_ANTHROPIC_MPS")
+    commands = []
+
+    def command(argv, env, *_):
+        commands.append((argv, env))
+        return 1, "", "install failed"
+
+    monkeypatch.setattr(run, "run_command", command)
+    monkeypatch.setattr(run.Runner, "check_external", lambda self, external, row: "")
+    monkeypatch.setattr(run.Runner, "api_not_served", lambda self, external, row: False)
+    monkeypatch.setattr(run.Gateway, "login_error", lambda self: "")
+    monkeypatch.setattr(run.time, "sleep", lambda seconds: None)
+    runner = run.Runner("claude", gateway, tmp_path, PUBLIC, {}, external=True)
+
+    runner.case(HAIKU.model, HAIKU)
+
+    argv, env = commands[0]
+    assert argv[argv.index("--workspace") + 1] == LOGIN_URL
+    assert WORKSPACE not in argv and STAGING_WORKSPACE not in argv
+    assert env["DATABRICKS_BEARER_COMMAND"] == f"/bin/cat {tmp_path / 'token'}"
+    assert TOKEN not in env.values() and "my-login-client-secret" not in env.values()
 
 
 def provider_pages(monkeypatch, *answers):
@@ -2387,7 +3564,8 @@ def test_a_private_name_that_contains_a_listed_one_is_removed_whole(listed, priv
 
 
 def test_external_models_are_selected_by_provider_and_exact_id(listed):
-    assert run.select_external("external", "families") == run.EXTERNAL_MODELS
+    # A service with its own login runs only when its provider is named.
+    assert run.select_external("external", "families") == [LUNA, GLM, GLM_MANTLE, FLASH]
     assert run.select_external("openai", "all") == [LUNA]
     assert run.select_external("external", "zai.glm-5") == [GLM, GLM_MANTLE]
     with pytest.raises(run.SetupError) as error:
@@ -2403,6 +3581,20 @@ def test_a_model_on_request_is_tested_only_when_named(monkeypatch):
     assert run.select_external("openai", "") == [LUNA]
     assert run.select_external("external", "all") == [LUNA, pro]
     assert run.select_external("openai", pro.model) == [pro]
+
+
+def test_a_login_service_runs_only_when_its_provider_is_named(monkeypatch):
+    login = run.External(
+        "anthropic", "main.ucode.test_login", "claude-haiku-5-5", "messages", login="UG_TEST"
+    )
+    monkeypatch.setattr(run, "EXTERNAL_MODELS", [LUNA, login])
+
+    assert run.select_external("external", "families") == [LUNA]
+    assert run.select_external("external", "all") == [LUNA]
+    assert run.select_external("anthropic", "families") == [login]
+    assert run.select_external("anthropic", "all") == [login]
+    with pytest.raises(run.SetupError):
+        run.select_external("external", login.model)
 
 
 def test_models_on_request_are_models_of_their_service():
@@ -2444,6 +3636,24 @@ def test_models_left_out_for_lacking_tool_calls_stay_out():
     assert not listed & set(left_out)
 
 
+def test_the_retired_personal_key_service_is_named_nowhere_in_the_harness():
+    retired = "ci_e2e_anthropic_nonrelay_mps"
+    roots = (ROOT / "factory", ROOT / ".github" / "workflows")
+    files = [
+        path
+        for root in roots
+        for path in root.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    ]
+
+    assert files
+    assert [
+        str(path.relative_to(ROOT))
+        for path in files
+        if retired in path.read_bytes().decode("utf-8", "replace")
+    ] == []
+
+
 def daily_round(tmp_path, broken):
     """Run the daily workflow's script with a stub `gh`: (exit code, the runs it asked for)."""
     workflow = (ROOT / ".github/workflows/external-model-compatibility.yml").read_text()
@@ -2466,10 +3676,21 @@ def daily_round(tmp_path, broken):
 def test_the_daily_external_round_starts_every_harness_that_takes_a_provider(tmp_path, broken):
     code, runs = daily_round(tmp_path, broken)
 
-    assert [line.split()[2] for line in runs] == [
-        f"{harness}-model-compatibility.yml" for harness in sorted(run.PROVIDER_HARNESSES)
+    # Anthropic has its own login, so each harness runs it in a round of its own.
+    expected = [
+        (f"{harness}-model-compatibility.yml", provider)
+        for harness in sorted(run.PROVIDER_HARNESSES)
+        for provider in ("external", "anthropic")
     ]
-    assert all("-f provider=external -f models=families" in line for line in runs)
+    started = []
+    for line in runs:
+        words = line.split()
+        provider = next(word for word in words if word.startswith("provider="))
+        request_id = next(word for word in words if word.startswith("request_id="))
+        assert "models=families" in words
+        assert re.fullmatch(r"request_id=external-daily-(anthropic-)?\d{4}-\d{2}-\d{2}", request_id)
+        started.append((words[2], provider.removeprefix("provider=")))
+    assert started == expected
     assert code == (broken != "none")
     for harness in run.PROVIDER_HARNESSES:
         assert (ROOT / f".github/workflows/{harness}-model-compatibility.yml").exists()
@@ -2523,7 +3744,13 @@ def test_workflows_offer_every_listed_provider(harness):
     workflow = (ROOT / f".github/workflows/{harness}-model-compatibility.yml").read_text()
     options = re.search(r"options:\n((?: +- \w+\n)+)", workflow).group(1)
 
-    assert re.findall(r"- (\w+)", options) == [run.DATABRICKS, "external", *run.PROVIDERS]
+    location = [run.LOCATION] if harness in run.LOCATION_HARNESSES else []
+    assert re.findall(r"- (\w+)", options) == [
+        run.DATABRICKS,
+        *location,
+        "external",
+        *run.PROVIDERS,
+    ]
     assert "provider: ${{ inputs.provider }}" in workflow
 
 
@@ -2749,7 +3976,8 @@ def test_a_blocked_prompt_summary_has_its_own_column():
     row = {"model": "m", "status": "NOT RUN", "checks": checks, "reason": "ok"}
 
     assert run.summary([row]).splitlines()[0] == (
-        "| Model | Status | Prompt | Tool call | Blocked prompt | Reason |"
+        "| Model | Status | Prompt | Tool call | Multi-turn | Streaming | Image tool result "
+        "| Blocked prompt | Reason |"
     )
 
 
@@ -2763,3 +3991,227 @@ def test_harness_workflows_offer_the_blocked_prompt_input(harness):
         r"        type: boolean\n        default: false\n",
         trigger,
     )
+
+
+LOCATED = run.Located("main.ucode", "main.ucode.ci_e2e_test", "gpt-6-1-sol")
+LOCATED_ROUTE = {"model": "models/system.ai.databricks-gpt-6-1-sol", "traffic": 100}
+
+
+def located_service(*destinations: dict, **routing) -> dict:
+    return {
+        "config": {
+            "routing": {
+                "destinations": [
+                    {
+                        "pay_per_token_config": {"model": one["model"]},
+                        **({"traffic_percentage": one["traffic"]} if "traffic" in one else {}),
+                        **({"is_deleted": True} if one.get("deleted") else {}),
+                    }
+                    for one in destinations
+                ],
+                **routing,
+            }
+        }
+    }
+
+
+def test_a_located_model_is_launched_with_its_schema_and_service(monkeypatch, tmp_path):
+    requests = []
+
+    def request(self, path, body=None, headers=None):
+        requests.append(body)
+        return 200, "{}"
+
+    launches = stub_launches(monkeypatch, (1, "", "it broke"))
+    monkeypatch.setattr(run.Gateway, "request", request)
+    runner = stub_runner(tmp_path, "copilot", located=[LOCATED])
+    row = runner.case(LOCATED.model, None, LOCATED)
+
+    argv = launches[0]
+    assert argv[:4] == ["ug", "copilot", "--model-location", LOCATED.schema]
+    assert argv[argv.index("--model") + 1] == LOCATED.service
+    assert row["model"] == LOCATED.service and row["served_model"] == "system.ai.gpt-6-1-sol"
+    assert row["model_location"] == LOCATED.schema
+    assert row["command"] == f"ug copilot --model-location main.ucode --model {LOCATED.service}"
+    # The direct request asks the service too, so a FAIL says where it broke.
+    assert [body["model"] for body in requests if body] == [LOCATED.service]
+    assert run.row_name(row) == f"{LOCATED.service} (system.ai.gpt-6-1-sol)"
+
+
+def test_ugs_refusal_of_a_located_service_is_not_offered(monkeypatch, tmp_path):
+    refusal = f"ERROR Model '{LOCATED.service}' isn't\navailable in ug copilot. Available models:"
+    stub_launches(monkeypatch, (1, "", refusal))
+    monkeypatch.setattr(run.Gateway, "request", lambda self, path, body=None: (200, "{}"))
+    row = stub_runner(tmp_path, "copilot", located=[LOCATED]).case(LOCATED.model, None, LOCATED)
+
+    assert row["status"] == "NOT SUPPORTED" and row["suspected_layer"] == "ug"
+
+
+def test_two_services_on_one_model_are_two_launches(monkeypatch, tmp_path):
+    twin = run.Located("main.ucode", "main.ucode.ci_e2e_twin", LOCATED.model)
+    launches = stub_launches(monkeypatch, (1, "", "it broke"))
+    monkeypatch.setattr(
+        run.Gateway, "request", lambda self, path, body=None, headers=None: (200, "{}")
+    )
+    runner = stub_runner(tmp_path, "copilot", located=[LOCATED, twin])
+    rows = [runner.case(one.model, None, one) for one in (LOCATED, twin)]
+
+    assert [row["model"] for row in rows] == [LOCATED.service, twin.service]
+    launched = {argv[argv.index("--model") + 1] for argv in launches}
+    assert launched == {LOCATED.service, twin.service}
+
+
+def test_a_located_services_name_is_kept_and_other_uc_names_removed(tmp_path):
+    runner = stub_runner(tmp_path, "copilot", located=[LOCATED])
+
+    text = runner.clean(f"{LOCATED.service} failed; main.private.thing too")
+    assert text == f"{LOCATED.service} failed; <name> too"
+
+
+@pytest.mark.parametrize("suffix", ["-internal-preview", "_v2", ".secret"])
+def test_a_longer_name_that_starts_with_a_located_service_is_still_removed(tmp_path, suffix):
+    runner = stub_runner(tmp_path, "copilot", located=[LOCATED])
+
+    name = f"{LOCATED.service}{suffix}"
+    assert name not in runner.clean(f"tried {name} first")
+
+
+def test_cleaning_text_with_nul_characters_still_removes_names(tmp_path):
+    runner = stub_runner(tmp_path, "copilot", located=[LOCATED])
+
+    text = runner.clean(f"\0{0}\0 {LOCATED.service} main.private.thing\0")
+    assert LOCATED.service in text and "main.private.thing" not in text
+
+
+def test_a_located_service_is_asked_on_the_api_ug_picks_for_it(monkeypatch, tmp_path):
+    paths = []
+
+    def request(self, path, body=None, headers=None):
+        paths.append(path)
+        return 200, "{}"
+
+    monkeypatch.setattr(run.Gateway, "request", request)
+    runner = stub_runner(tmp_path, "copilot", located=[LOCATED])
+    runner.direct_call("gpt-6-luna", "main.ucode.gpt-6-luna")
+    runner.direct_call("claude-haiku-4-5", "main.ucode.ci_e2e_claude")
+
+    responses, anthropic = (
+        runner.spec["direct"][key]["path"] for key in ("responses", "anthropic")
+    )
+    assert paths == [responses, anthropic]
+
+
+@pytest.mark.parametrize(
+    ("service", "ok"),
+    [
+        (located_service(LOCATED_ROUTE), True),
+        (located_service({**LOCATED_ROUTE, "model": "models/system.ai.gpt-6-1-sol"}), True),
+        (located_service(LOCATED_ROUTE, {**LOCATED_ROUTE, "deleted": True}), True),
+        (
+            located_service({**LOCATED_ROUTE, "deleted": True}, {"model": LOCATED_ROUTE["model"]}),
+            False,
+        ),
+        (located_service(LOCATED_ROUTE, {"model": "models/x", "traffic": 0}), True),
+        (located_service({"model": LOCATED_ROUTE["model"]}, {"model": "models/x"}), False),
+        (located_service({"model": LOCATED_ROUTE["model"]}), True),
+        (located_service({**LOCATED_ROUTE, "traffic": None}), True),
+        (
+            located_service(
+                LOCATED_ROUTE,
+                fallback={"destinations": [{"model": "models/x", "is_deleted": True}]},
+            ),
+            True,
+        ),
+        (located_service(LOCATED_ROUTE, fallback={"destinations": []}), True),
+        (
+            located_service(
+                LOCATED_ROUTE,
+                fallback={"destinations": [{"model": "models/x", "traffic_percentage": 0}]},
+            ),
+            True,
+        ),
+        (located_service({**LOCATED_ROUTE, "model": "system.ai.databricks-gpt-6-1-sol"}), True),
+        (None, False),
+        (located_service(), False),
+        (
+            located_service({**LOCATED_ROUTE, "traffic": 50}, {**LOCATED_ROUTE, "traffic": 50}),
+            False,
+        ),
+        (located_service({**LOCATED_ROUTE, "traffic": 90}), False),
+        (located_service({**LOCATED_ROUTE, "model": "models/system.ai.claude-haiku-5-5"}), False),
+        (
+            located_service(
+                LOCATED_ROUTE,
+                fallback={"destinations": [{"pay_per_token_config": {"model": "models/x"}}]},
+            ),
+            False,
+        ),
+        (
+            located_service(
+                LOCATED_ROUTE,
+                budget_fallbacks=[{"destination": {"pay_per_token_config": {"model": "models/x"}}}],
+            ),
+            False,
+        ),
+    ],
+)
+def test_a_located_service_must_send_all_its_traffic_to_its_listed_model(monkeypatch, service, ok):
+    import ucode.databricks
+
+    monkeypatch.setattr(
+        ucode.databricks,
+        "get_model_service",
+        lambda name, workspace, token: (service, None if service else "HTTP 404"),
+    )
+    problem = run.located_route_error(LOCATED, WORKSPACE, TOKEN)
+
+    assert (problem == "") is ok
+    assert TOKEN not in problem and WORKSPACE not in problem
+
+
+def test_located_services_are_selected_by_service_or_model(monkeypatch):
+    other = run.Located("main.ucode", "main.ucode.other", "claude-haiku-5-5")
+    monkeypatch.setattr(run, "LOCATED_MODELS", [LOCATED, other])
+
+    assert run.select_located("families") == [LOCATED, other]
+    assert run.select_located("system.ai.claude-haiku-5-5") == [other]
+    assert run.select_located(LOCATED.service) == [LOCATED]
+    with pytest.raises(run.SetupError):
+        run.select_located("gpt-6-1-sol,unlisted-1")
+    with pytest.raises(run.SetupError):
+        run.select_located(" , ")
+
+
+def test_the_listed_location_harnesses_and_services_are_real(tmp_path):
+    assert "copilot" in run.LOCATION_HARNESSES
+    for harness in run.LOCATION_HARNESSES:
+        # A harness without one would fail every row mid-run instead of at setup.
+        assert stub_runner(tmp_path, harness).location_route(run.LOCATED_MODELS[0].service)
+    for one in run.LOCATED_MODELS:
+        assert one.service.startswith(f"{one.schema}.") and one.service.count(".") == 2
+        assert not one.model.startswith("system.ai.")
+
+
+def test_a_harness_without_a_location_run_refuses_one(tmp_path):
+    with pytest.raises(SystemExit):
+        run.main(["--harness", "pi", "--provider", "location", "--output", str(tmp_path)])
+
+
+@pytest.mark.parametrize(
+    ("located", "routed"),
+    [(run.Located("main.ucode", "main.ucode.gone", "secretmodel-7"), True), (LOCATED, False)],
+)
+def test_a_location_run_stops_before_any_launch_on_a_bad_service(
+    launch, monkeypatch, located, routed
+):
+    import ucode.databricks
+
+    monkeypatch.setattr(run, "LOCATED_MODELS", [located])
+    service = located_service(LOCATED_ROUTE if routed else {**LOCATED_ROUTE, "traffic": 50})
+    monkeypatch.setattr(
+        ucode.databricks, "get_model_service", lambda name, workspace, token: (service, None)
+    )
+    code, rows, public, _ = launch("ok", models="all", harness="copilot", provider="location")
+
+    assert code == 3 and not rows
+    assert "secretmodel-7" not in public
