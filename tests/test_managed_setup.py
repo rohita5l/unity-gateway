@@ -424,19 +424,24 @@ class TestProviderServiceSupport:
         assert supports_provider_service("codex", "amazon_bedrock")
         assert supports_provider_service("codex", "bedrock_mantle")
 
-    def test_claude_does_not_support_openai(self):
-        assert not supports_provider_service("claude", "openai")
+    def test_claude_supports_openai_and_azure_openai(self):
+        assert supports_provider_service("claude", "openai")
+        assert supports_provider_service("claude", "azure_openai")
 
-    def test_copilot_supports_anthropic_openai_bedrock_and_foundry(self):
+    def test_claude_does_not_support_gemini_enterprise(self):
+        assert not supports_provider_service("claude", "gemini_enterprise")
+
+    def test_copilot_supports_anthropic_openai_bedrock_foundry_and_gemini_enterprise(self):
         for provider_type in (
             "anthropic",
             "amazon_bedrock",
             "openai",
             "azure_openai",
             "microsoft_foundry",
+            "gemini_enterprise",
         ):
             assert supports_provider_service("copilot", provider_type), provider_type
-        assert not supports_provider_service("copilot", "gemini_enterprise")
+        assert not supports_provider_service("copilot", "custom")
 
     @pytest.mark.parametrize("tool", ["opencode", "kilo", "pi"])
     def test_multi_api_agents_support_claude_and_gpt_providers(self, tool):

@@ -660,7 +660,9 @@ def test_hook_routes_preserves_assignment_and_records_model(configured, selected
     assert body["route_options"] == [
         {"model": model, "harness": "claude"} for model in (HAIKU, SONNET)
     ]
-    assert 0 < options["timeout"] <= cowork_routing.ROUTE_TIMEOUT_SECONDS
+    # A coarse (Windows) monotonic clock can read zero elapsed; rounding at boot-scale
+    # monotonic values then lands just above the budget.
+    assert 0 < options["timeout"] <= cowork_routing.ROUTE_TIMEOUT_SECONDS + 1e-6
     assert request.get_header("X-claude-code-session-id") == "session"
     if log_held:
         assert session_log.read_decisions("cowork", "session") == []
@@ -2648,6 +2650,15 @@ def test_disable_saves_cowork_opt_out_over_a_later_managed_default(cowork_cli, m
     assert not (root / cowork_routing.CONFIG_FILENAME).exists()
 
 
+def _switch_workspace_in_picker(*args, **kwargs):
+    # Another terminal selects a different workspace while this picker is open.
+    other = state.load_state()
+    other["workspace"] = "https://other.example.com"
+    other["workspace_id"] = "other-id"
+    state.save_state(other)
+    return ["cowork"]
+
+
 def test_picker_disable_saves_no_cowork_opt_out_when_the_workspace_changes(cowork_cli, monkeypatch):
     from ucode.smart_routing import controls
 
@@ -2657,15 +2668,7 @@ def test_picker_disable_saves_no_cowork_opt_out_when_the_workspace_changes(cowor
     state.save_state(saved)
     monkeypatch.setattr(controls, "has_terminal", lambda: True)
 
-    def switch_workspace(*args, **kwargs):
-        # Another terminal selects a different workspace while this picker is open.
-        other = state.load_state()
-        other["workspace"] = "https://other.example.com"
-        other["workspace_id"] = "other-id"
-        state.save_state(other)
-        return ["cowork"]
-
-    monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", switch_workspace)
+    monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", _switch_workspace_in_picker)
     monkeypatch.setattr(cowork, "configure_cowork", lambda *a, **kw: pytest.fail("unexpected"))
     result = runner.invoke(cli.app, ["smart-router", "disable"])
     assert result.exit_code == 1, result.output
