@@ -1611,9 +1611,12 @@ Cowork requires UG,
 a configured Claude Desktop profile and Claude Desktop Cowork opened once. Restart
 Desktop after a change. `enable` and `disable` save an explicit Cowork
 preference that overrides the workspace's managed `smart_routing.enabled` default;
-`status` shows `(preference)` for it and `(managed default)` while Cowork follows the
-workspace. `disable` saves an explicit off even when Cowork is already off by default,
-so a later managed default won't turn Cowork on until you run `enable`. `ug cowork-smart-routing on|off|status` remains available.
+`status` shows `(preference)` for it, `(managed default)` while the workspace turns
+Cowork on, and `(default)` when Cowork is off with no preference and no managed default
+turning it on. `disable` saves an explicit off even when Cowork is already off by default,
+so a later managed default won't turn Cowork on until you run `enable`. On an
+unconfigured workspace, a Cowork `disable` saves nothing and reports that Smart Router
+is already off, so run `ug configure` first. `ug cowork-smart-routing on|off|status` remains available.
 
 #### Admin deployment for direct Claude Code
 
