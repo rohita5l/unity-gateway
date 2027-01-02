@@ -204,7 +204,11 @@ def session_control(action: str, session: str) -> str:
     state = _runtime_state()
     if os.environ.get("UCODE_SESSION_ENV_FILE"):
         raise RuntimeError("Use the session controls provided by your UG launch.")
-    if state.get(ENABLED_KEY) is not True or not _workspace_matches(state, dict(os.environ)):
+    if (
+        state.get(ENABLED_KEY) is not True
+        or _other_workspace(state)
+        or not _workspace_matches(state, dict(os.environ))
+    ):
         raise RuntimeError("Direct Claude routing is unavailable for this workspace.")
     marker = _off_marker(state, session)
     if action == "off":

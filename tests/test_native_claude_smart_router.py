@@ -589,6 +589,33 @@ def test_enable_all_turns_on_supported_targets_and_names_the_rest(native, monkey
     assert calls == ["on"]
 
 
+def test_session_controls_refuse_a_workspace_that_no_longer_owns_the_hook(native, monkeypatch):
+    saved, _ = native
+    monkeypatch.delenv("UCODE_SESSION_ENV_FILE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"{WORKSPACE}/ai-gateway/anthropic")
+    native_claude.set_enabled(True)
+    assert native_claude.session_control("status", "first") == "on"
+    other = {
+        "workspace": "https://other.example.com",
+        "profile": "other-profile",
+        "claude_models": {"sonnet": MODEL},
+    }
+    monkeypatch.setattr(native_claude, "load_state", lambda: dict(other))
+    monkeypatch.setattr(native_claude, "save_state", other.update)
+    native_claude.set_enabled(True)
+    monkeypatch.setattr(native_claude, "load_state", lambda: dict(saved))
+    assert saved[native_claude.ENABLED_KEY] is True
+    with pytest.raises(RuntimeError, match="unavailable"):
+        native_claude.session_control("status", "first")
+    assert (
+        native_claude.route(
+            _spawn(native[1].parent), {"ANTHROPIC_BASE_URL": f"{WORKSPACE}/ai-gateway/anthropic"}
+        )
+        is None
+    )
+
+
 def test_disabling_other_workspace_preserves_active_hooks(native, monkeypatch):
     saved, settings = native
     native_claude.set_enabled(True)
