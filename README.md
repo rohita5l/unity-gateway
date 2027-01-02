@@ -1583,7 +1583,9 @@ separate Codex app-server. Both targets report unsupported in `status`.
 
 Cowork requires UG,
 a configured Claude Desktop profile and Claude Desktop Cowork opened once. Restart
-Desktop after a change. `ug cowork-smart-routing on|off|status` remains available.
+Desktop after a change. `disable` saves an explicit off for Cowork even when it is
+already off by default, so a later managed `smart_routing.enabled` default won't turn
+Cowork on until you run `enable`. `ug cowork-smart-routing on|off|status` remains available.
 
 #### Admin deployment for direct Claude Code
 
