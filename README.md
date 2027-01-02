@@ -1578,7 +1578,8 @@ read the same hooks and skills. Changing either affects both. Cowork is separate
 Direct routing requires Claude Code 2.1.325 or later. If the session transcript cannot confirm a compatible
 version or Claude forces a subagent model, UG leaves the spawn unchanged.
 Direct Claude routes fresh general-purpose subagents from the allowed gateway catalog captured at enable time.
-Re-enable after the catalog changes. Both clients must already use the same
+Re-enable after the catalog changes. The hook skips a session launched with smart routing
+off. Both clients must already use the same
 gateway and workspace as UG. Desktop selects its own connection. If the hook
 cannot verify that connection, it skips routing. This control does not set up
 Desktop profiles, remote sessions or Chat. Desktop routing still needs live verification. UG installs the Smart Router skill, a user hook and
@@ -1603,9 +1604,8 @@ and streams without matching evidence continue with Codex's own selection.
 This provides subagent model selection only. Native CLI and Desktop verification
 against a live workspace is outstanding.
 
-Cowork requires UG,
-a configured Claude Desktop profile and Claude Desktop Cowork opened once. Restart
-Desktop after a change. `enable` and `disable` save an explicit Cowork
+Cowork requires `ug configure --agents claude` with an explicit profile, and Claude
+Desktop Cowork must have been opened once. Restart Desktop after a change. `enable` and `disable` save an explicit Cowork
 preference that overrides the workspace's managed `smart_routing.enabled` default;
 `status` shows `(preference)` for it, `(managed default)` while the workspace turns
 Cowork on, and `(default)` when Cowork is off with no preference and no managed default
