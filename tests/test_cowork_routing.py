@@ -2664,7 +2664,9 @@ def test_picker_disable_saves_no_cowork_opt_out_when_the_workspace_changes(cowor
 
     monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", switch_workspace)
     monkeypatch.setattr(cowork, "configure_cowork", lambda *a, **kw: pytest.fail("unexpected"))
-    runner.invoke(cli.app, ["smart-router", "disable"])
+    result = runner.invoke(cli.app, ["smart-router", "disable"])
+    assert result.exit_code == 1, result.output
+    assert "The selected workspace changed while the picker was open" in result.output
     after = state.load_state()
     assert after["workspace"].startswith("https://other.example.com")
     assert cowork_routing.ENABLED_STATE_KEY not in after
