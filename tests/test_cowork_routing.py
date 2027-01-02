@@ -1899,6 +1899,8 @@ def cowork_cli(configured, tmp_path, monkeypatch):
     monkeypatch.setattr(cowork, "discover_cowork_root", lambda: account)
     monkeypatch.setattr(cowork, "_install_plugin", lambda *args: None)
     monkeypatch.setattr(cli, "load_managed_mcp_servers", lambda *args: [])
+    # smart_routing.controls imports the function from ucode.mcp at call time.
+    monkeypatch.setattr("ucode.mcp.managed_mcp_servers", lambda *args: [])
     monkeypatch.setattr(cowork, "_workspace_skill_records", lambda *args: [])
     saved = state.load_state()
     saved[cowork_routing.ENABLED_STATE_KEY] = False
