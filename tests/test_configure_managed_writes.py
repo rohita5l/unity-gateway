@@ -251,6 +251,40 @@ def test_revert_cli_reports_managed_file_deletion_failure(
     assert cli_mod.load_state() == state_before
 
 
+def test_revert_cli_removes_native_claude_smart_router(monkeypatch, isolated_revert):
+    from ucode.smart_routing import native_claude
+
+    calls = []
+    monkeypatch.setattr(native_claude, "cleanup", lambda: calls.append("cleanup"))
+    cli_mod.save_state({"workspace": WS})
+
+    result = CliRunner().invoke(cli_mod.app, ["revert"])
+
+    assert result.exit_code == 0, result.output
+    assert calls == ["cleanup"]
+    assert "Could not remove native Claude Smart Router" not in _flat(result.output)
+    assert cli_mod.load_state() == {}
+
+
+def test_revert_cli_keeps_state_when_native_claude_cleanup_fails(monkeypatch, isolated_revert):
+    from ucode.smart_routing import native_claude
+
+    def fail():
+        raise RuntimeError("agent file was changed")
+
+    monkeypatch.setattr(native_claude, "cleanup", fail)
+    cli_mod.save_state({"workspace": WS})
+    state_before = cli_mod.load_state()
+
+    result = CliRunner().invoke(cli_mod.app, ["revert"])
+
+    output = _flat(result.output)
+    assert result.exit_code == 1, result.output
+    assert _flat("Could not remove native Claude Smart Router: agent file was changed") in output
+    assert _flat("ug state retained. Fix the Claude Smart Router cleanup") in output
+    assert cli_mod.load_state() == state_before
+
+
 @pytest.mark.parametrize("tool, display", [("claude", "Claude Code"), ("codex", "Codex")])
 @pytest.mark.parametrize("manifest_present", [False, True], ids=["no-manifest", "no-agent-record"])
 def test_revert_cli_explains_untracked_managed_file(
