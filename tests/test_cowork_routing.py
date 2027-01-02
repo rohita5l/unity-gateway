@@ -2603,6 +2603,74 @@ def test_unified_smart_router_controls_cowork(cowork_cli):
     assert not (root / cowork_routing.CONFIG_FILENAME).exists()
 
 
+@pytest.mark.parametrize(
+    "flags", [["--all"], ["--agents", "cowork"], []], ids=["all", "named", "picker"]
+)
+def test_disable_saves_cowork_opt_out_over_a_later_managed_default(cowork_cli, monkeypatch, flags):
+    from ucode.smart_routing import controls
+
+    runner, root, _ = cowork_cli
+    saved = state.load_state()
+    saved.pop(cowork_routing.ENABLED_STATE_KEY)
+    state.save_state(saved)
+    assert cowork_routing.ENABLED_STATE_KEY not in state.load_state()
+    monkeypatch.setattr(controls, "has_terminal", lambda: True)
+    monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", lambda *a, **kw: ["cowork"])
+
+    def publish(enabled):
+        managed_config.save_managed_state(
+            WORKSPACE,
+            {
+                "enabled_agents": [
+                    {
+                        "agent": "CODING_AGENT_CLAUDE_CODE",
+                        "config": {"smart_routing": {"enabled": enabled}},
+                    }
+                ]
+            },
+        )
+
+    publish(False)
+    # Cowork is already off, so disable saves the opt-out without refreshing the plugin.
+    monkeypatch.setattr(
+        cowork, "configure_cowork", lambda *a, **kw: pytest.fail("unexpected refresh")
+    )
+    disabled = runner.invoke(cli.app, ["smart-router", "disable", *flags])
+    assert disabled.exit_code == 0, disabled.output
+    assert state.load_state()[cowork_routing.ENABLED_STATE_KEY] is False
+    publish(True)
+    assert not cowork_routing.is_enabled(state.load_state())
+    status = runner.invoke(cli.app, ["smart-router", "status"])
+    assert "Cowork: off" in status.output and "managed default" not in status.output
+    assert not (root / cowork_routing.CONFIG_FILENAME).exists()
+
+
+def test_picker_disable_saves_no_cowork_opt_out_when_the_workspace_changes(cowork_cli, monkeypatch):
+    from ucode.smart_routing import controls
+
+    runner, root, _ = cowork_cli
+    saved = state.load_state()
+    saved.pop(cowork_routing.ENABLED_STATE_KEY)
+    state.save_state(saved)
+    monkeypatch.setattr(controls, "has_terminal", lambda: True)
+
+    def switch_workspace(*args, **kwargs):
+        # Another terminal selects a different workspace while this picker is open.
+        other = state.load_state()
+        other["workspace"] = "https://other.example.com"
+        other["workspace_id"] = "other-id"
+        state.save_state(other)
+        return ["cowork"]
+
+    monkeypatch.setattr("ucode.ui.prompt_for_multi_selection", switch_workspace)
+    monkeypatch.setattr(cowork, "configure_cowork", lambda *a, **kw: pytest.fail("unexpected"))
+    runner.invoke(cli.app, ["smart-router", "disable"])
+    after = state.load_state()
+    assert after["workspace"].startswith("https://other.example.com")
+    assert cowork_routing.ENABLED_STATE_KEY not in after
+    assert not (root / cowork_routing.CONFIG_FILENAME).exists()
+
+
 def test_unified_smart_router_rejects_unsupported_or_invalid_selections(cowork_cli):
     from rich.text import Text
 

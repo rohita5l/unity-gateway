@@ -102,6 +102,22 @@ def _apply(names: list[str], enabled: bool, *, shown: tuple | None = None) -> No
         configure_cowork(state, "on" if enabled else "off")
 
 
+def _save_cowork_opt_out(shown: tuple | None = None) -> None:
+    """Pin Cowork off when it is off only by default, so a later managed default can't turn it on."""
+    from ucode.agents.desktop import cowork_routing
+    from ucode.state import load_state, save_state
+
+    state = load_state()
+    if shown is not None and _workspace(state) != shown:
+        return  # A picker answer applies only to the workspace it was shown for.
+    if isinstance(state.get(cowork_routing.ENABLED_STATE_KEY), bool):
+        return
+    if not state.get("workspace") or not state.get("profile"):
+        return
+    state[cowork_routing.ENABLED_STATE_KEY] = False
+    save_state(state)  # Routing is already off, so the plugin needs no refresh.
+
+
 def change(*, enabled: bool, agents: str | None, all_agents: bool) -> None:
     if agents is not None and all_agents:
         raise typer.BadParameter("Choose --all or --agents.")
@@ -138,6 +154,8 @@ def change(*, enabled: bool, agents: str | None, all_agents: bool) -> None:
         # Turning off Cowork when it is already off is a no-op, not a setup error. Other
         # targets always run their off path, which keeps an opt-out a stale policy hides.
         current = _enabled()
+        if "cowork" in names and "cowork" not in current:
+            _save_cowork_opt_out(shown)
         names = [name for name in names if name != "cowork" or name in current]
         if not names:
             typer.echo("Smart Router is already off. Nothing changed.")
